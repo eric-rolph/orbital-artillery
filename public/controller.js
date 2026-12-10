@@ -306,6 +306,12 @@ function onChannelOpen(e) {
   activateControls();
 }
 
+function haptic(ms) {
+  if (typeof navigator.vibrate !== 'function') return;
+  if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
+  try { navigator.vibrate(ms); } catch {}
+}
+
 /** Unlock the gamepad UI — shared by the P2P and relay activation paths. */
 function activateControls() {
   gate.classList.add('hidden');
@@ -314,7 +320,7 @@ function activateControls() {
   whoLabel.textContent = `PLAYER ${playerId}`;
   // Push the initial aim/power so the Screen matches the dial on first paint.
   aimDirty = powerDirty = true;
-  if (navigator.vibrate) navigator.vibrate(30);
+  haptic(30);
 }
 
 function onChannelClose(e) {
@@ -439,7 +445,7 @@ function doFire(e) {
   if (e) e.preventDefault();
   if (!transportUp()) return;
   send({ t: 'fire' });
-  if (navigator.vibrate) navigator.vibrate(45); // punchy haptic
+  haptic(45); // punchy haptic
 }
 fireBtn.addEventListener('touchstart', doFire, { passive: false });
 fireBtn.addEventListener('mousedown', doFire);
