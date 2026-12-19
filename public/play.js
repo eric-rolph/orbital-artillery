@@ -5,17 +5,18 @@
 import {
   DT,
   MAX_STEPS,
+  SUDDEN_DEATH_TIME,
   UPGRADE_CARDS,
-  WEAPONS,
+  computeOrbitalPhase,
   verifyOrbitClearance,
 } from './screen/physics.js';
 import {
   applyControllerInput,
   applyGuestEvent,
   applySnapshot,
+  computeMedals,
   createGameState,
   handlePlayerDropped,
-  maybeStartMatch,
   prepareNextRound,
   resetMatch,
   serializeSnapshot,
@@ -32,6 +33,7 @@ import { createAudioEngine } from './shared/audio.js';
 const url = new URL(location.href);
 const queryCode = (url.searchParams.get('code') || url.searchParams.get('join') || '').toUpperCase();
 const queryMode = url.searchParams.get('mode') || (queryCode ? 'guest' : 'solo');
+const queryTurn = url.searchParams.get('turn') === 'wego' ? 'wego' : 'realtime';
 const forceRelay = url.searchParams.get('relay') === '1';
 
 let roleMode = queryMode; // 'solo' | 'host' | 'guest' | 'quickmatch' | 'local2p'
@@ -44,12 +46,12 @@ const audio = createAudioEngine();
 
 let state = createGameState({
   ruleset: 'duel',
+  turnMode: queryTurn,
   mapId: 'kepler',
   mutatorId: 'none',
 });
 verifyOrbitClearance(state.system);
 
-// Networking instances (instantiated per mode)
 let hostNet = null;
 let guestNet = null;
 let quickMatchWs = null;
@@ -59,7 +61,9 @@ let lastSnapSentAt = 0;
 let lastCraterLenSent = 0;
 let lastRoundSent = 1;
 let lastDraftRenderedKey = '';
-let lastRenderedGameOver = false;
+let lastRenderedGameOverKey = '';
+let manualPowerLock = false;
+let hintDismissed = false;
 
 // ==========================  DOM REFS  ==========================
 const modeBadge = document.getElementById('mode-badge');
@@ -68,12 +72,16 @@ const roomCodeTxt = document.getElementById('room-code-txt');
 const copyLinkBtn = document.getElementById('copy-link-btn');
 const qrBtn = document.getElementById('qr-btn');
 const mapSelect = document.getElementById('map-select');
+const turnSelect = document.getElementById('turn-select');
 const mutatorSelect = document.getElementById('mutator-select');
 const botDiffSelect = document.getElementById('bot-diff-select');
 const inviteFromSoloBtn = document.getElementById('invite-from-solo-btn');
+const musicBtn = document.getElementById('music-btn');
 const muteBtn = document.getElementById('mute-btn');
-const statusPill = document.getElementById('status-pill');
+const phasePill = document.getElementById('phase-pill');
+const orbitalPhaseTxt = document.getElementById('orbital-phase-txt');
 const statusTxt = document.getElementById('status-txt');
+const hintToast = document.getElementById('hint-toast');
 
 const p1Label = document.getElementById('p1-label');
 const p2Label = document.getElementById('p2-label');
@@ -94,6 +102,7 @@ const shieldBtn = document.getElementById('shield-btn');
 const pingBtn = document.getElementById('ping-btn');
 const fireBtn = document.getElementById('fire-btn');
 const weaponBtns = [...document.querySelectorAll('.w-btn')];
+const emoteBtns = [...document.querySelectorAll('.emote-btn')];
 
 const draftOverlay = document.getElementById('draft-overlay');
 const draftTitle = document.getElementById('draft-title');
@@ -102,6 +111,7 @@ const draftGrid = document.getElementById('draft-grid');
 const gameoverOverlay = document.getElementById('gameover-overlay');
 const winnerTitle = document.getElementById('winner-title');
 const winnerSub = document.getElementById('winner-sub');
+const statsGrid = document.getElementById('stats-grid');
 const rematchBtn = document.getElementById('rematch-btn');
 const qrOverlay = document.getElementById('qr-overlay');
 const qrBox = document.getElementById('qr-box');
@@ -114,18 +124,32 @@ const continueBotBtn = document.getElementById('continue-bot-btn');
 const bannerEl = document.getElementById('banner');
 const bannerMsgEl = document.getElementById('banner-msg');
 
-// ==========================  AUDIO & MUTE  ==========================
-function syncMuteUI() {
+turnSelect.value = queryTurn;
+
+// ==========================  AUDIO & MUSIC  ==========================
+function syncAudioUI() {
   muteBtn.textContent = audio.isMuted() ? 'SFX OFF' : 'SFX ON';
+  musicBtn.textContent = audio.isMusicEnabled() && !audio.isMuted() ? 'MUSIC ON' : 'MUSIC OFF';
 }
-syncMuteUI();
+syncAudioUI();
 muteBtn.addEventListener('click', () => {
   audio.setMuted(!audio.isMuted());
   if (!audio.isMuted()) audio.unlock();
-  syncMuteUI();
+  syncAudioUI();
+});
+musicBtn.addEventListener('click', () => {
+  audio.setMusicEnabled(!audio.isMusicEnabled());
+  if (audio.isMusicEnabled() && !audio.isMuted()) audio.unlock();
+  syncAudioUI();
 });
 window.addEventListener('pointerdown', () => audio.unlock(), { once: true });
 window.addEventListener('keydown', () => audio.unlock(), { once: true });
+
+function dismissHint() {
+  if (hintDismissed) return;
+  hintDismissed = true;
+  hintToast?.classList.add('hidden');
+}
 
 // ==========================  STEP HOOKS  ==========================
 function showBanner(text, color = '#fff', seconds = 1.4) {
@@ -139,11 +163,21 @@ const stepHooks = {
   onBannerExpire() {
     bannerEl.classList.remove('show');
   },
+  onRematch() {
+    lastRenderedGameOverKey = '';
+    lastCraterLenSent = 0;
+  },
   onEvent(ev) {
     if (hostNet) hostNet.broadcast('event', ev);
     switch (ev.type) {
       case 'fire': audio.fire(ev.weapon, ev.power); break;
       case 'graze': audio.graze(); break;
+      case 'orbit-boost': audio.orbitBoost(ev.tier); break;
+      case 'sat-deploy': audio.satDeploy(); break;
+      case 'sat-laser': audio.satLaser(); break;
+      case 'comet-shatter': audio.cometShatter(); break;
+      case 'emote': audio.emote(); break;
+      case 'lock': audio.lockIn(); break;
       case 'split': audio.split(); break;
       case 'well': audio.wellDeploy(); break;
       case 'airburst': audio.airburst(); break;
@@ -171,17 +205,17 @@ const stepHooks = {
     showBanner(`PLAYER ${shooter.id} +${points} PT`, shooter.color, 1.1);
   },
   onGameOver(shooter) {
-    showBanner(`PLAYER ${shooter.id} WINS`, shooter.color, 2.5);
+    showBanner(`PLAYER ${shooter.id} WINS`, shooter.color, 2.4);
   },
 };
 
 // ==========================  INPUT DISPATCH  ==========================
 function dispatchLocalInput(msg, targetPlayerId = localPlayerId) {
   if (!targetPlayerId) return;
+  if (msg.t === 'fire') dismissHint();
   if (isAuthoritative) {
     applyControllerInput(state, targetPlayerId, msg, stepHooks);
   } else if (guestNet) {
-    // Immediate zero-lag prediction on local turret while sending to Host!
     if (msg.t === 'aim' || msg.t === 'power' || msg.t === 'weapon' || msg.t === 'ping') {
       applyControllerInput(state, targetPlayerId, msg);
     }
@@ -226,7 +260,7 @@ function enterSoloMode() {
   roomPill.style.display = 'none';
   copyLinkBtn.style.display = 'none';
   qrBtn.style.display = 'none';
-  statusPill.style.display = 'none';
+  statusTxt.textContent = '';
 
   resetMatch(state, true);
   startCountdown(state, 1.5);
@@ -234,7 +268,7 @@ function enterSoloMode() {
 
 function enterLocal2PMode() {
   roleMode = 'local2p';
-  localPlayerId = 0; // show both previews for shared laptop
+  localPlayerId = 0;
   isAuthoritative = true;
   state.turrets[0].connected = true;
   state.turrets[0].isBot = false;
@@ -246,8 +280,7 @@ function enterLocal2PMode() {
   p2Label.textContent = 'P2 (ARROWS+ENTER)';
   botDiffSelect.style.display = 'none';
   inviteFromSoloBtn.style.display = 'none';
-  statusPill.style.display = 'flex';
-  statusTxt.textContent = 'P1: A/D Crawl · W/S Pwr · Q/E Aim · Space Fire | P2: Arrows · ,/. Aim · Enter Fire';
+  statusTxt.textContent = 'P1: Q/E Aim · W/S Pwr · A/D Move · Space | P2: ,/. Aim · Arrows · Enter';
 
   resetMatch(state, true);
   startCountdown(state, 2);
@@ -258,7 +291,6 @@ function startHostMode(overrideCode) {
   localPlayerId = 1;
   isAuthoritative = true;
 
-  // Warm up against Bot while waiting for friend!
   state.turrets[0].connected = true;
   state.turrets[0].isBot = false;
   state.turrets[1].connected = true;
@@ -273,8 +305,7 @@ function startHostMode(overrideCode) {
   roomPill.style.display = 'inline';
   copyLinkBtn.style.display = 'inline-block';
   qrBtn.style.display = 'inline-block';
-  statusPill.style.display = 'flex';
-  statusTxt.textContent = 'Share invite link — warm up vs AI while waiting for Player 2…';
+  statusTxt.textContent = 'Warming up vs AI — waiting for P2';
 
   resetMatch(state, true);
   startCountdown(state, 1.5);
@@ -296,9 +327,7 @@ function startHostMode(overrideCode) {
           state.turrets[1].isBot = false;
           state.turrets[1].connected = true;
           p2Label.textContent = hostNet.isPlayerRelay(2) ? 'PLAYER 2 (RELAY)' : 'PLAYER 2 (P2P)';
-          statusTxt.textContent = hostNet.isPlayerRelay(2)
-            ? 'Connected via Relay — Live Match!'
-            : 'Direct P2P Connected — Live Match!';
+          statusTxt.textContent = hostNet.isPlayerRelay(2) ? 'Relay Connected' : 'Direct P2P';
           lastCraterLenSent = 0;
           resetMatch(state, true);
           startCountdown(state, 3);
@@ -312,7 +341,7 @@ function startHostMode(overrideCode) {
       onSpectatorReady() {
         lastCraterLenSent = 0;
         const cnt = hostNet.getSpectatorCount();
-        if (cnt > 0) statusTxt.textContent = `Live Match · ${cnt} spectator${cnt > 1 ? 's' : ''}`;
+        if (cnt > 0) statusTxt.textContent = `${cnt} spectator${cnt > 1 ? 's' : ''}`;
       },
       onPlayerDropped(pid) {
         if (pid === 2 && !state.turrets[1].isBot) {
@@ -349,11 +378,10 @@ function startGuestMode(code) {
   modeBadge.textContent = 'ONLINE GUEST';
   roomPill.style.display = 'inline';
   roomCodeTxt.textContent = code;
-  statusPill.style.display = 'flex';
-  statusTxt.textContent = `Connecting to room ${code}…`;
+  statusTxt.textContent = `Connecting to ${code}…`;
   mapSelect.disabled = true;
+  turnSelect.disabled = true;
   mutatorSelect.disabled = true;
-  rematchBtn.style.display = 'none';
 
   p1Label.textContent = 'HOST (P1)';
   p2Label.textContent = 'YOU (P2)';
@@ -365,8 +393,9 @@ function startGuestMode(code) {
         modeBadge.textContent = 'SPECTATOR';
         p2Label.textContent = 'PLAYER 2';
         document.getElementById('controls-bar').style.display = 'none';
+        rematchBtn.style.display = 'none';
       }
-      statusTxt.textContent = 'Joined! Establishing low-latency link…';
+      statusTxt.textContent = 'Joined! Linking…';
     },
     onTransportChange(kind) {
       statusTxt.textContent = kind === 'p2p' ? 'Direct P2P Connected' : 'Connected via Relay';
@@ -374,6 +403,7 @@ function startGuestMode(code) {
     onState(snap) {
       applySnapshot(state, snap, localPlayerId);
       mapSelect.value = state.mapId;
+      turnSelect.value = state.turnMode;
       mutatorSelect.value = state.mutatorId;
       dropOverlay.classList.remove('show');
     },
@@ -395,12 +425,10 @@ function startGuestMode(code) {
 
 function startQuickMatchMode() {
   roleMode = 'quickmatch';
-  // Warm up vs Bot while matchmaking!
   enterSoloMode();
   modeBadge.textContent = 'QUICK MATCH';
   inviteFromSoloBtn.style.display = 'none';
-  statusPill.style.display = 'flex';
-  statusTxt.textContent = 'Searching for an online opponent (warm up vs AI)…';
+  statusTxt.textContent = 'Searching for challenger (warm up vs AI)…';
 
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   quickMatchWs = new WebSocket(`${proto}://${location.host}/api/quickmatch`);
@@ -408,23 +436,19 @@ function startQuickMatchMode() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'queued') {
-      statusTxt.textContent = 'In queue — waiting for challenger (playing vs AI)…';
+      statusTxt.textContent = 'In queue — waiting for challenger…';
     } else if (msg.type === 'matched' && msg.code) {
       try { quickMatchWs.close(); } catch {}
       quickMatchWs = null;
-      if (msg.role === 'host') {
-        startHostMode(msg.code);
-      } else {
-        startGuestMode(msg.code);
-      }
+      if (msg.role === 'host') startHostMode(msg.code);
+      else startGuestMode(msg.code);
     }
   });
   quickMatchWs.addEventListener('error', () => {
-    statusTxt.textContent = 'Quick Match unavailable — playing Solo vs AI.';
+    statusTxt.textContent = 'Quick Match unavailable — playing Solo vs AI';
   });
 }
 
-// Boot selected mode
 if (queryMode === 'local2p') enterLocal2PMode();
 else if (queryMode === 'quickmatch') startQuickMatchMode();
 else if (queryMode === 'host') startHostMode(queryCode || undefined);
@@ -474,6 +498,13 @@ mapSelect.addEventListener('change', () => {
   startCountdown(state, 1.5);
 });
 
+turnSelect.addEventListener('change', () => {
+  if (!isAuthoritative) return;
+  state.turnMode = turnSelect.value === 'wego' ? 'wego' : 'realtime';
+  prepareNextRound(state, undefined, mapSelect.value, mutatorSelect.value);
+  startCountdown(state, 1.5);
+});
+
 mutatorSelect.addEventListener('change', () => {
   if (!isAuthoritative) return;
   state.mutatorId = mutatorSelect.value;
@@ -486,15 +517,17 @@ botDiffSelect.addEventListener('change', () => {
 });
 
 rematchBtn.addEventListener('click', () => {
-  if (!isAuthoritative) return;
-  gameoverOverlay.classList.remove('show');
-  lastRenderedGameOver = false;
-  lastCraterLenSent = 0;
-  resetMatch(state, true);
-  startCountdown(state, 2);
+  dispatchLocalInput({ t: 'rematch' });
 });
 
-// ==========================  CANVAS + KEYBOARD + TOUCH CONTROLS  ==========================
+for (const btn of emoteBtns) {
+  btn.addEventListener('click', () => {
+    const text = btn.dataset.em;
+    if (text) dispatchLocalInput({ t: 'emote', m: text });
+  });
+}
+
+// ==========================  DIRECT VECTOR AIM + POWER CONTROLS  ==========================
 function screenToWorld(clientX, clientY) {
   const rect = canvas.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
@@ -505,6 +538,10 @@ function screenToWorld(clientX, clientY) {
     x: (cx - ox) / scale,
     y: (cy - oy) / scale,
   };
+}
+
+function powerFromDistance(dist) {
+  return Math.max(0.05, Math.min(1, (dist - 55) / 260));
 }
 
 let activePointerDown = false;
@@ -527,8 +564,14 @@ canvas.addEventListener('pointerdown', (e) => {
   activePointerDown = true;
   const w = screenToWorld(e.clientX, e.clientY);
   lastPointerWorld = w;
-  const angle = Math.atan2(w.y - turret.y, w.x - turret.x);
-  dispatchLocalInput({ t: 'aim', a: angle }, pid);
+  const dx = w.x - turret.x;
+  const dy = w.y - turret.y;
+  dispatchLocalInput({ t: 'aim', a: Math.atan2(dy, dx) }, pid);
+  if (!manualPowerLock && !e.shiftKey) {
+    const p = powerFromDistance(Math.hypot(dx, dy));
+    dispatchLocalInput({ t: 'power', p }, pid);
+    syncPowerSlider(p);
+  }
   if (e.pointerType !== 'touch') {
     dispatchLocalInput({ t: 'fire' }, pid);
   }
@@ -543,14 +586,20 @@ canvas.addEventListener('pointermove', (e) => {
   if (!turret) return;
 
   const w = screenToWorld(e.clientX, e.clientY);
+  const dx = w.x - turret.x;
+  const dy = w.y - turret.y;
   if (e.shiftKey && lastPointerWorld) {
-    // Precision vernier aiming when holding Shift!
     const prevA = Math.atan2(lastPointerWorld.y - turret.y, lastPointerWorld.x - turret.x);
-    const nextA = Math.atan2(w.y - turret.y, w.x - turret.x);
+    const nextA = Math.atan2(dy, dx);
     const delta = Math.atan2(Math.sin(nextA - prevA), Math.cos(nextA - prevA));
     dispatchLocalInput({ t: 'aim', a: turret.aim + delta * 0.25 }, pid);
   } else {
-    dispatchLocalInput({ t: 'aim', a: Math.atan2(w.y - turret.y, w.x - turret.x) }, pid);
+    dispatchLocalInput({ t: 'aim', a: Math.atan2(dy, dx) }, pid);
+    if (!manualPowerLock) {
+      const p = powerFromDistance(Math.hypot(dx, dy));
+      dispatchLocalInput({ t: 'power', p }, pid);
+      syncPowerSlider(p);
+    }
   }
   lastPointerWorld = w;
 });
@@ -567,6 +616,7 @@ canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   const pid = roleMode === 'local2p' ? 1 : localPlayerId;
   if (!pid) return;
+  manualPowerLock = true;
   const turret = state.turrets[pid - 1];
   const nextP = Math.max(0, Math.min(1, turret.power + (e.deltaY < 0 ? 0.04 : -0.04)));
   dispatchLocalInput({ t: 'power', p: nextP }, pid);
@@ -582,6 +632,7 @@ function syncPowerSlider(p) {
 pwrSlider.addEventListener('input', () => {
   const pid = roleMode === 'local2p' ? 1 : localPlayerId;
   if (!pid) return;
+  manualPowerLock = true;
   const p = Number(pwrSlider.value) / 100;
   pwrReadout.textContent = `${pwrSlider.value}%`;
   dispatchLocalInput({ t: 'power', p }, pid);
@@ -591,8 +642,7 @@ for (const btn of weaponBtns) {
   btn.addEventListener('click', () => {
     const pid = roleMode === 'local2p' ? 1 : localPlayerId;
     if (!pid) return;
-    const w = Number(btn.dataset.w);
-    dispatchLocalInput({ t: 'weapon', w }, pid);
+    dispatchLocalInput({ t: 'weapon', w: Number(btn.dataset.w) }, pid);
   });
 }
 
@@ -610,7 +660,6 @@ bindHoldButton(pingBtn, () => dispatchLocalInput({ t: 'ping', on: true }), () =>
 shieldBtn.addEventListener('click', () => dispatchLocalInput({ t: 'shield' }));
 fireBtn.addEventListener('click', () => dispatchLocalInput({ t: 'fire' }));
 
-// Keyboard state for smooth continuous aim/power/crawl
 const heldKeys = new Set();
 
 window.addEventListener('keydown', (e) => {
@@ -635,18 +684,18 @@ window.addEventListener('keydown', (e) => {
     if (p1) dispatchLocalInput({ t: 'ability' }, p1);
   } else if (code === 'KeyQ') {
     if (p1 && roleMode !== 'local2p') dispatchLocalInput({ t: 'ping', on: true }, p1);
-  } else if (['Digit1', 'Digit2', 'Digit3', 'Digit4'].includes(code)) {
+  } else if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'].includes(code)) {
     if (p1) dispatchLocalInput({ t: 'weapon', w: Number(code.replace('Digit', '')) - 1 }, p1);
   } else if (roleMode === 'local2p') {
     if (code === 'Enter') dispatchLocalInput({ t: 'fire' }, 2);
     else if (code === 'Slash') dispatchLocalInput({ t: 'shield' }, 2);
-    else if (code === 'Digit7') dispatchLocalInput({ t: 'weapon', w: 0 }, 2);
-    else if (code === 'Digit8') dispatchLocalInput({ t: 'weapon', w: 1 }, 2);
-    else if (code === 'Digit9') dispatchLocalInput({ t: 'weapon', w: 2 }, 2);
-    else if (code === 'Digit0') dispatchLocalInput({ t: 'weapon', w: 3 }, 2);
+    else if (code === 'Digit6') dispatchLocalInput({ t: 'weapon', w: 0 }, 2);
+    else if (code === 'Digit7') dispatchLocalInput({ t: 'weapon', w: 1 }, 2);
+    else if (code === 'Digit8') dispatchLocalInput({ t: 'weapon', w: 2 }, 2);
+    else if (code === 'Digit9') dispatchLocalInput({ t: 'weapon', w: 3 }, 2);
+    else if (code === 'Digit0') dispatchLocalInput({ t: 'weapon', w: 4 }, 2);
   }
 
-  // Update crawl move direction cleanly
   if (roleMode === 'local2p') {
     const d1 = (heldKeys.has('KeyD') ? 1 : 0) - (heldKeys.has('KeyA') ? 1 : 0);
     const d2 = (heldKeys.has('ArrowRight') ? 1 : 0) - (heldKeys.has('ArrowLeft') ? 1 : 0);
@@ -702,6 +751,7 @@ function processContinuousKeys(dt) {
   if (heldKeys.has('KeyW') || heldKeys.has('ArrowUp')) { nextP += 0.45 * dt; changedP = true; }
   if (heldKeys.has('KeyS') || heldKeys.has('ArrowDown')) { nextP -= 0.45 * dt; changedP = true; }
   if (changedP) {
+    manualPowerLock = true;
     nextP = Math.max(0, Math.min(1, nextP));
     dispatchLocalInput({ t: 'power', p: nextP }, pid);
     syncPowerSlider(nextP);
@@ -725,6 +775,27 @@ function renderCardsChips(el, cards) {
   }
 }
 
+function renderMatchStats(t1, t2) {
+  const buildCol = (t, title, cls) => {
+    const s = t.stats || {};
+    const acc = s.shots > 0 ? Math.round((s.hits / s.shots) * 100) : 0;
+    const medals = computeMedals(s);
+    const medalsHtml = medals.map((m) => `<span class="medal-pill" title="${m.desc}">★ ${m.title}</span>`).join('');
+    return `
+      <div class="stat-col">
+        <div class="p-name ${cls}" style="margin-bottom:6px;">${title} · ${t.score} PTS</div>
+        <div class="stat-line"><span>Accuracy</span><b>${acc}% (${s.hits || 0}/${s.shots || 0})</b></div>
+        <div class="stat-line"><span>Sun Grazes</span><b>${s.grazes || 0}</b></div>
+        <div class="stat-line"><span>180°/360° Orbits</span><b>${s.orbits || 0}</b></div>
+        <div class="stat-line"><span>Shield Parries</span><b>${s.parries || 0}</b></div>
+        <div class="stat-line"><span>Max Single Hit</span><b>${s.maxShotDmg || 0} DMG</b></div>
+        <div class="medals-row">${medalsHtml || '<span style="font-size:0.72rem; opacity:0.5;">No medals this match</span>'}</div>
+      </div>
+    `;
+  };
+  statsGrid.innerHTML = buildCol(t1, p1Label.textContent, 'p1c') + buildCol(t2, p2Label.textContent, 'p2c');
+}
+
 function syncHUD() {
   const [t1, t2] = state.turrets;
   p1Score.textContent = String(t1.score);
@@ -740,6 +811,38 @@ function syncHUD() {
   renderCardsChips(p1Cards, t1.cards);
   renderCardsChips(p2Cards, t2.cards);
 
+  // Orbital phase & WeGo telemetry pill
+  if (state.turnMode === 'wego' && state.phase === 'playing') {
+    phasePill.classList.add('wego');
+    orbitalPhaseTxt.textContent = state.wegoSubPhase === 'plan'
+      ? `WEGO PLAN · ${Math.max(0, state.planTimer).toFixed(1)}s`
+      : 'VOLLEY IN FLIGHT';
+  } else if (state.flarePhase !== 'idle') {
+    phasePill.classList.add('wego');
+    orbitalPhaseTxt.textContent = state.flarePhase === 'telegraph' ? 'SOLAR FLARE IMMINENT' : 'CORONAL WAVE!';
+  } else if (state.roundTime > SUDDEN_DEATH_TIME) {
+    phasePill.classList.add('wego');
+    orbitalPhaseTxt.textContent = 'STAR COLLAPSING · HIGH GRAVITY';
+  } else {
+    phasePill.classList.remove('wego');
+    const op = computeOrbitalPhase(state.system, state.simTime);
+    orbitalPhaseTxt.textContent = op.phase === 'CONJUNCTION'
+      ? 'CONJUNCTION · OPEN LANE'
+      : op.phase === 'OPPOSITION'
+        ? 'OPPOSITION · SLINGSHOT'
+        : 'ORBITAL TRANSIT';
+  }
+
+  // Adaptive synth music tension (0..1)
+  const minHpFrac = Math.min(hp1Pct, hp2Pct) / 100;
+  const tension = Math.min(
+    1,
+    (1 - minHpFrac) * 0.65 +
+    (state.flarePhase !== 'idle' ? 0.35 : 0) +
+    (state.roundTime > SUDDEN_DEATH_TIME ? 0.35 : 0),
+  );
+  audio.updateMusicTension(tension);
+
   const myTurret = localPlayerId ? state.turrets[localPlayerId - 1] : state.turrets[0];
   if (myTurret) {
     for (const btn of weaponBtns) {
@@ -748,22 +851,27 @@ function syncHUD() {
     shieldBtn.disabled = myTurret.shieldCd > 0 || state.phase !== 'playing';
     shieldBtn.textContent = myTurret.shieldCd > 0 ? `SHIELD ${Math.ceil(myTurret.shieldCd)}s` : 'SHIELD';
 
-    // Show mid-flight 2nd-tap prompt when player has an armed special shell in space!
-    const armed = state.projectiles.find(
-      (p) => p.owner === myTurret.id && !p.abilityUsed && !p.isChild && p.age >= 0.14 && p.weapon > 0,
-    );
-    fireBtn.textContent = armed
-      ? (armed.weapon === 1 ? 'SPLIT!' : armed.weapon === 2 ? 'BURST!' : 'ANCHOR!')
-      : 'FIRE';
+    if (state.turnMode === 'wego' && state.wegoSubPhase === 'plan' && state.phase === 'playing') {
+      fireBtn.classList.toggle('locked', !!myTurret.lockedIn);
+      fireBtn.textContent = myTurret.lockedIn ? 'LOCKED ✔' : 'LOCK IN';
+    } else {
+      fireBtn.classList.remove('locked');
+      const armed = state.projectiles.find(
+        (p) => p.owner === myTurret.id && !p.abilityUsed && !p.isChild && p.age >= 0.14 && p.weapon > 0,
+      );
+      fireBtn.textContent = armed
+        ? (armed.weapon === 1 ? 'SPLIT!' : armed.weapon === 2 ? 'BURST!' : armed.weapon === 3 ? 'ANCHOR!' : 'DEPLOY!')
+        : 'FIRE';
+    }
   }
 
-  // Draft overlay sync
+  // Draft overlay
   if (state.phase === 'draft') {
     const canPick = roleMode === 'local2p' || state.draftLoserId === localPlayerId;
     const key = `${state.roundNumber}:${state.draftLoserId}:${canPick}:${state.draftChoices.map((c) => c.id).join(',')}`;
     if (lastDraftRenderedKey !== key) {
       lastDraftRenderedKey = key;
-      draftTitle.textContent = canPick ? 'PICK AN UPGRADE CARD' : `PLAYER ${state.draftLoserId} DRAFTING…`;
+      draftTitle.textContent = canPick ? 'PICK A SOLAR TECH CARD' : `PLAYER ${state.draftLoserId} DRAFTING…`;
       draftGrid.innerHTML = '';
       state.draftChoices.forEach((card, i) => {
         const b = document.createElement('button');
@@ -787,23 +895,31 @@ function syncHUD() {
     draftOverlay.classList.remove('show');
   }
 
-  // Gameover overlay sync
+  // Post-match overlay + Mutual Rematch vote counter
   if (state.phase === 'gameover') {
-    if (!lastRenderedGameOver) {
-      lastRenderedGameOver = true;
+    const votes = state.rematchVotes || [];
+    const goKey = `${t1.score}-${t2.score}-${votes.join(',')}`;
+    if (lastRenderedGameOverKey !== goKey) {
+      lastRenderedGameOverKey = goKey;
       const w = t1.score >= t2.score ? t1 : t2;
       winnerTitle.textContent = `PLAYER ${w.id} WINS THE MATCH!`;
       winnerTitle.style.color = w.color;
       winnerSub.textContent = `Final Score: ${t1.score} — ${t2.score} (${state.roundNumber} rounds)`;
+      renderMatchStats(t1, t2);
+      const votedByMe = localPlayerId && votes.includes(localPlayerId);
+      const isOnlinePvP = !t1.isBot && !t2.isBot && (roleMode === 'host' || roleMode === 'guest');
+      rematchBtn.textContent = isOnlinePvP
+        ? (votedByMe ? `REMATCH (${votes.length}/2 WAITING…)` : `REMATCH (${votes.length}/2)`)
+        : 'PLAY AGAIN';
       gameoverOverlay.classList.add('show');
     }
   } else {
-    lastRenderedGameOver = false;
+    lastRenderedGameOverKey = '';
     gameoverOverlay.classList.remove('show');
   }
 }
 
-// ==========================  MAIN SIMULATION & RENDER LOOP  ==========================
+// ==========================  MAIN LOOP  ==========================
 let lastTime = null;
 let accumulator = 0;
 
@@ -825,7 +941,6 @@ function frame(now) {
     }
     if (steps === MAX_STEPS) accumulator = 0;
 
-    // Broadcast ~25Hz world snapshots when hosting an online match
     if (hostNet && now - lastSnapSentAt >= 40) {
       lastSnapSentAt = now;
       if (state.roundNumber !== lastRoundSent) {
@@ -840,7 +955,7 @@ function frame(now) {
     stepGuestVisuals(state, dtReal);
   }
 
-  renderer.render(state, { localPlayerId });
+  renderer.render(state, { localPlayerId, showAimTelemetry: localPlayerId > 0 });
   syncHUD();
 }
 

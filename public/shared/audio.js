@@ -1,20 +1,28 @@
 /* ==========================================================================
- * Orbital Artillery — Procedural Web Audio Synthesizer
+ * Orbital Artillery — Procedural Web Audio SFX + Adaptive Space Synth Bed
  * ==========================================================================
  *
- * Zero-dependency Web Audio synth providing tactile feedback for launches,
- * sun-graze plasma boosts, mid-flight abilities, shield parries, craters,
- * solar flares, and score transitions. Safe no-op in headless/test runtimes.
+ * Zero-dependency Web Audio engine providing:
+ *   • Tactile weapon launches, sun-graze swells, orbital loop harmonics,
+ *     satellite lasers, comet shatters, shield parries, craters, and flares
+ *   • Optional adaptive interstellar synth pad that breathes and intensifies
+ *     dynamically during Solar Flares, Sudden Death, and low-HP clutches
+ *   • Safe no-op in headless/Node test runtimes
  * ========================================================================== */
 
 export function createAudioEngine(win = globalThis) {
   let ctx = null;
   let muted = false;
+  let musicEnabled = true;
   let noiseBuf = null;
   let lastTickAt = 0;
 
+  // Ambient adaptive synth nodes
+  let musicNodes = null;
+
   try {
     muted = win.localStorage?.getItem('oa-muted') === '1';
+    musicEnabled = win.localStorage?.getItem('oa-music') !== '0';
   } catch {}
 
   function ensureContext() {
@@ -29,28 +37,116 @@ export function createAudioEngine(win = globalThis) {
     if (!Ctor) return null;
     try {
       ctx = new Ctor();
-      // Pre-build 1s white-noise buffer for explosions/thrusters.
       noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
       const data = noiseBuf.getChannelData(0);
       for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      if (musicEnabled) startMusicBed(ctx);
       return ctx;
     } catch {
       return null;
     }
   }
 
+  function startMusicBed(c) {
+    if (musicNodes || !c || muted || !musicEnabled) return;
+    try {
+      const master = c.createGain();
+      master.gain.setValueAtTime(0.0001, c.currentTime);
+      master.gain.linearRampToValueAtTime(0.055, c.currentTime + 2.2);
+
+      const filter = c.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(420, c.currentTime);
+      filter.Q.setValueAtTime(1.4, c.currentTime);
+
+      // Slow breathing LFO modulating filter cutoff
+      const lfo = c.createOscillator();
+      const lfoGain = c.createGain();
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(0.11, c.currentTime);
+      lfoGain.gain.setValueAtTime(140, c.currentTime);
+      lfo.connect(lfoGain);
+      lfoGain.connect(filter.frequency);
+      lfo.start();
+
+      // Warm Dm9 cosmic drone voices
+      const freqs = [73.42, 110.0, 174.61, 220.0, 329.63];
+      const oscs = freqs.map((f, idx) => {
+        const o = c.createOscillator();
+        const g = c.createGain();
+        o.type = idx < 2 ? 'triangle' : 'sine';
+        o.frequency.setValueAtTime(f, c.currentTime);
+        o.detune.setValueAtTime((idx - 2) * 4.5, c.currentTime);
+        g.gain.setValueAtTime(idx < 2 ? 0.34 : 0.16, c.currentTime);
+        o.connect(g);
+        g.connect(filter);
+        o.start();
+        return o;
+      });
+
+      filter.connect(master);
+      master.connect(c.destination);
+      musicNodes = { master, filter, lfo, oscs };
+    } catch {
+      musicNodes = null;
+    }
+  }
+
+  function stopMusicBed() {
+    if (!musicNodes) return;
+    try {
+      const { master, lfo, oscs } = musicNodes;
+      if (ctx) {
+        master.gain.cancelScheduledValues(ctx.currentTime);
+        master.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.15);
+      }
+      setTimeout(() => {
+        try { lfo.stop(); } catch {}
+        for (const o of oscs) { try { o.stop(); } catch {} }
+      }, 450);
+    } catch {}
+    musicNodes = null;
+  }
+
+  function updateMusicTension(tension = 0) {
+    if (!musicNodes || !ctx) return;
+    const t = Math.max(0, Math.min(1, tension));
+    try {
+      musicNodes.filter.frequency.setTargetAtTime(400 + t * 950, ctx.currentTime, 0.35);
+      musicNodes.master.gain.setTargetAtTime(0.048 + t * 0.036, ctx.currentTime, 0.35);
+    } catch {}
+  }
+
   function unlock() {
-    ensureContext();
+    const c = ensureContext();
+    if (c && musicEnabled && !musicNodes) startMusicBed(c);
   }
 
   function setMuted(next) {
     muted = !!next;
     try { win.localStorage?.setItem('oa-muted', muted ? '1' : '0'); } catch {}
+    if (muted) stopMusicBed();
+    else if (musicEnabled && ctx) startMusicBed(ctx);
     return muted;
   }
 
   function isMuted() {
     return muted;
+  }
+
+  function setMusicEnabled(next) {
+    musicEnabled = !!next;
+    try { win.localStorage?.setItem('oa-music', musicEnabled ? '1' : '0'); } catch {}
+    if (!musicEnabled) stopMusicBed();
+    else if (!muted) {
+      const c = ensureContext();
+      if (c) startMusicBed(c);
+    }
+    return musicEnabled;
+  }
+
+  function isMusicEnabled() {
+    return musicEnabled;
   }
 
   function noiseBurst(c, startTime, duration, freqStart, freqEnd, gainPeak, q = 1.2) {
@@ -95,19 +191,18 @@ export function createAudioEngine(win = globalThis) {
     const t0 = c.currentTime;
     const pScale = 0.8 + power * 0.45;
     if (weaponId === 2) {
-      // Seismic heavy mortar
       tone(c, 'sawtooth', 140 * pScale, 36, 0.28, 0.22);
       noiseBurst(c, t0, 0.22, 650, 120, 0.20, 0.8);
     } else if (weaponId === 3) {
-      // Anomaly launcher
       tone(c, 'triangle', 420 * pScale, 150, 0.22, 0.16);
       tone(c, 'sine', 680, 320, 0.18, 0.10, 0.02);
+    } else if (weaponId === 4) {
+      tone(c, 'sine', 340 * pScale, 760, 0.18, 0.14);
+      tone(c, 'triangle', 520, 980, 0.14, 0.10, 0.03);
     } else if (weaponId === 1) {
-      // Cluster crisp launch
       tone(c, 'square', 310 * pScale, 110, 0.14, 0.12);
       noiseBurst(c, t0, 0.12, 1400, 320, 0.12, 1.4);
     } else {
-      // Classic plasma punch
       tone(c, 'triangle', 260 * pScale, 68, 0.18, 0.18);
       noiseBurst(c, t0, 0.14, 1100, 240, 0.14, 1.1);
     }
@@ -117,10 +212,58 @@ export function createAudioEngine(win = globalThis) {
     const c = ensureContext();
     if (!c) return;
     const t0 = c.currentTime;
-    // Shimmering harmonic surge
     tone(c, 'sawtooth', 260, 780, 0.36, 0.12, 0);
     tone(c, 'sine', 390, 1170, 0.38, 0.12, 0.02);
     noiseBurst(c, t0, 0.28, 800, 3400, 0.10, 2.2);
+  }
+
+  function orbitBoost(tier = 1) {
+    const c = ensureContext();
+    if (!c) return;
+    if (tier >= 2) {
+      // Glorious 360° Kepler Orbit chord!
+      [587.33, 880, 1174.66, 1760].forEach((f, i) => {
+        tone(c, 'sine', f, f * 1.03, 0.36, 0.11, i * 0.045);
+      });
+    } else {
+      tone(c, 'sine', 440, 660, 0.20, 0.10, 0);
+      tone(c, 'triangle', 660, 880, 0.22, 0.09, 0.05);
+    }
+  }
+
+  function satDeploy() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sine', 520, 1040, 0.16, 0.12, 0);
+    tone(c, 'triangle', 780, 1560, 0.18, 0.10, 0.06);
+  }
+
+  function satLaser() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sawtooth', 1600, 420, 0.11, 0.09);
+  }
+
+  function cometShatter() {
+    const c = ensureContext();
+    if (!c) return;
+    [987.77, 1318.51, 1567.98, 2093].forEach((f, i) => {
+      tone(c, 'sine', f, f * 0.96, 0.24, 0.10, i * 0.035);
+    });
+    noiseBurst(c, c.currentTime, 0.22, 3200, 1200, 0.11, 2.5);
+  }
+
+  function lockIn() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sine', 640, 960, 0.10, 0.10);
+  }
+
+  function emote() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sine', 740, 987, 0.09, 0.07, 0);
+    tone(c, 'sine', 987, 1174, 0.11, 0.06, 0.05);
   }
 
   function split() {
@@ -224,8 +367,17 @@ export function createAudioEngine(win = globalThis) {
     unlock,
     setMuted,
     isMuted,
+    setMusicEnabled,
+    isMusicEnabled,
+    updateMusicTension,
     fire,
     graze,
+    orbitBoost,
+    satDeploy,
+    satLaser,
+    cometShatter,
+    lockIn,
+    emote,
     split,
     retro,
     airburst,

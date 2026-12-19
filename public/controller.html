@@ -65,11 +65,11 @@
     main { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 2px 16px 0; min-height: 0; }
 
     /* ---------- Weapons Row ---------- */
-    .weapons { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .weapons { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }
     .w-pill {
-      padding: 7px 4px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.14);
-      background: rgba(255,255,255,0.04); color: #e8eefc; font-weight: 800; font-size: 0.7rem;
-      letter-spacing: 0.05em; text-align: center;
+      padding: 7px 2px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.04); color: #e8eefc; font-weight: 800; font-size: 0.64rem;
+      letter-spacing: 0.03em; text-align: center;
     }
     .w-pill.active { border-color: var(--p); background: rgba(124,196,255,0.2); box-shadow: 0 0 10px rgba(124,196,255,0.25); }
 
@@ -175,6 +175,7 @@
       <button class="w-pill" data-w="1">CLUSTER</button>
       <button class="w-pill" data-w="2">SEISMIC</button>
       <button class="w-pill" data-w="3">ANOMALY</button>
+      <button class="w-pill" data-w="4">ORBITER</button>
     </div>
 
     <div class="pad-row">

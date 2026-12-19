@@ -1,18 +1,9 @@
 /* ==========================================================================
- * Orbital Artillery — Game State, Combat Loop, Cards, Bot AI & Snapshots
- * ==========================================================================
- *
- * Pure, DOM-free state container and state transitions supporting:
- *   • Two rulesets: 'classic' (1-hit point mode) & 'duel' (100 HP + Upgrade Cards)
- *   • 4 weapons with active mid-flight 2nd-tap abilities
- *   • Planet crawling, Pulse Shield / Mirror Parry, Terrain Craters, Supply Pods
- *   • Solar Instability Flares (night-side shadow cover!)
- *   • Bot AI powered by the time-true trajectory preview oracle
- *   • Compact Host->Guest & Screen->Controller state snapshots
+ * Orbital Artillery — Game State, Combat Loop, WeGo Turns, Satellites,
+ * Comets, Orbital Loop Style Bonuses, Cards, Bot AI & Snapshots
  * ========================================================================== */
 
 import {
-  ARENA_MAPS,
   DT,
   ENERGY_REGEN,
   FIRE_COOLDOWN,
@@ -21,7 +12,6 @@ import {
   FLARE_WAVE_SPEED,
   MAX_ENERGY,
   MAX_HP,
-  MUTATORS,
   PROJ_R,
   SHIELD_COOLDOWN,
   SHIELD_DURATION,
@@ -34,20 +24,57 @@ import {
   WALK_SPEED,
   WEAPONS,
   WIN_SCORE,
+  WORLD_H,
+  WORLD_W,
   carveCrater,
   classifyProjectile,
   computeTrajectoryPreview,
   createProjectile,
   createSolarSystem,
   findImpactedPlanet,
+  gravityAt,
   hasCard,
   integrateProjectile,
+  isInSolarShadow,
   lutRadius,
   lutSlope,
   mulberry32,
   planetPosAt,
   splitClusterProjectile,
 } from './physics.js';
+
+export const ALLOWED_EMOTES = ['NICE SHOT!', 'WHAT A CURVE!', 'PARRIED!', 'SOLAR!', 'NOOO!', 'GG!'];
+export const WEGO_PLAN_SECONDS = 7.0;
+export const WEGO_EXEC_MAX_SECONDS = 6.2;
+
+function createPlayerStats() {
+  return {
+    shots: 0,
+    hits: 0,
+    grazes: 0,
+    orbits: 0,
+    parries: 0,
+    craters: 0,
+    comets: 0,
+    maxShotDmg: 0,
+  };
+}
+
+/** Derive celebratory end-of-match medals from a player's telemetry stats. */
+export function computeMedals(stats) {
+  const medals = [];
+  if (!stats) return medals;
+  if (stats.orbits >= 1) medals.push({ title: "KEPLER'S GHOST", desc: 'Landed a 180°/360° orbital curve' });
+  if (stats.grazes >= 2) medals.push({ title: 'SUN SKIMMER', desc: 'Master of the solar corona' });
+  if (stats.parries >= 1) medals.push({ title: 'IRON DOME', desc: 'Deflected incoming ordnance' });
+  if (stats.craters >= 4) medals.push({ title: 'WORLD BREAKER', desc: 'Reshaped planetary terrain' });
+  if (stats.comets >= 1) medals.push({ title: 'COMET HUNTER', desc: 'Shattered an icy Halley comet' });
+  if (stats.shots >= 3 && stats.hits / stats.shots >= 0.55) {
+    medals.push({ title: 'SHARPSHOOTER', desc: `${Math.round((stats.hits / stats.shots) * 100)}% shot accuracy` });
+  }
+  if (stats.maxShotDmg >= 80) medals.push({ title: 'SOLAR SUPERNOVA', desc: `${stats.maxShotDmg} DMG single strike` });
+  return medals.slice(0, 4);
+}
 
 /** Create a turret anchored at a local surface angle on its home planet. */
 export function createTurret(id, planet, anchorAngle, defaultAim, color) {
@@ -74,6 +101,7 @@ export function createTurret(id, planet, anchorAngle, defaultAim, color) {
     shieldTimer: 0,
     shieldCd: 0,
     pinging: false,
+    lockedIn: false,
     recoil: 0,
     cooldown: 0,
     connected: false,
@@ -83,6 +111,7 @@ export function createTurret(id, planet, anchorAngle, defaultAim, color) {
     flash: 0,
     cards: [],
     lastShotPoints: [],
+    stats: createPlayerStats(),
   };
 }
 
@@ -117,7 +146,6 @@ export function updateBodies(state) {
   }
 }
 
-/** Emit a discrete game event (for audio, haptics, and online guest sync). */
 function pushEvent(state, hooks, ev) {
   state.pendingEvents.push(ev);
   if (state.pendingEvents.length > 64) state.pendingEvents.shift();
@@ -125,18 +153,23 @@ function pushEvent(state, hooks, ev) {
 }
 
 function spawnParticle(state, x, y, vx, vy, color, life = 0.5, size = 3, kind = 'spark') {
-  if (state.particles.length > 260) state.particles.shift();
+  if (state.particles.length > 320) state.particles.shift();
   state.particles.push({ x, y, vx, vy, color, life, maxLife: life, size, kind });
 }
 
 function spawnRing(state, x, y, maxR, color, life = 0.45, lineWidth = 3) {
-  if (state.rings.length > 32) state.rings.shift();
+  if (state.rings.length > 36) state.rings.shift();
   state.rings.push({ x, y, maxR, color, life, maxLife: life, lineWidth });
 }
 
-function spawnPopup(state, x, y, text, color = '#fff', life = 1.1) {
-  if (state.popups.length > 24) state.popups.shift();
+function spawnPopup(state, x, y, text, color = '#fff', life = 1.15) {
+  if (state.popups.length > 28) state.popups.shift();
   state.popups.push({ x, y, vy: -38, text, color, life, maxLife: life });
+}
+
+function spawnBeam(state, x1, y1, x2, y2, color = '#34d399', life = 0.24) {
+  if (state.beams.length > 16) state.beams.shift();
+  state.beams.push({ x1, y1, x2, y2, color, life, maxLife: life });
 }
 
 function spawnExplosion(state, x, y, color, count = 16, speed = 180, size = 3.5, maxR = 54) {
@@ -151,11 +184,29 @@ function spawnExplosion(state, x, y, color, count = 16, speed = 180, size = 3.5,
       Math.cos(a) * sp,
       Math.sin(a) * sp,
       i % 3 === 0 ? '#ffffff' : color,
-      0.32 + Math.random() * 0.42,
+      0.32 + Math.random() * 0.45,
       size * (0.6 + Math.random() * 0.8),
       'spark',
     );
   }
+}
+
+function triggerCameraFocus(state, x, y, zoom = 1.14, duration = 0.75) {
+  state.cameraFocus = { x, y };
+  state.cameraTargetZoom = Math.max(state.cameraTargetZoom || 1, zoom);
+  state.cameraFocusTimer = Math.max(state.cameraFocusTimer || 0, duration);
+}
+
+/** Check clear line of sight between two points vs central sun. */
+function hasSunLineOfSight(x1, y1, x2, y2, sun) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  if (len2 < 1) return true;
+  const t = Math.max(0, Math.min(1, ((sun.x - x1) * dx + (sun.y - y1) * dy) / len2));
+  const cx = x1 + dx * t;
+  const cy = y1 + dy * t;
+  return Math.hypot(cx - sun.x, cy - sun.y) > sun.r + 12;
 }
 
 /** Create the authoritative match state for the Screen or Online Host. */
@@ -166,6 +217,7 @@ export function createGameState(options = {}) {
   const mapId = options.mapId || 'kepler';
   const mutatorId = options.mutatorId || 'none';
   const ruleset = options.ruleset || 'classic'; // 'classic' | 'duel'
+  const turnMode = options.turnMode === 'wego' ? 'wego' : 'realtime';
   const system = createSolarSystem(seed, options.planetConfigs, { mapId, mutatorId });
   const turrets = [
     createTurret(1, system.planets[0], -Math.PI * 0.62, -0.15, '#ff6b6b'),
@@ -177,6 +229,10 @@ export function createGameState(options = {}) {
     mapId: system.mapId,
     mutatorId: system.mutatorId,
     ruleset,
+    turnMode,
+    wegoSubPhase: 'plan', // 'plan' | 'execute' (used when turnMode === 'wego')
+    planTimer: WEGO_PLAN_SECONDS,
+    execTimer: 0,
     roundNumber: 1,
     nextProjId: 1,
     nextPodId: 1,
@@ -188,9 +244,13 @@ export function createGameState(options = {}) {
     turrets,
     projectiles: [],
     wells: [],
+    satellites: [],
+    comets: [],
     pods: [],
-    craters: [], // applied crater descriptors for snapshot sync
-    fx: [],      // legacy 'vaporize' effects preserved for tests
+    craters: [],
+    beams: [],
+    emotes: [],
+    fx: [],
     particles: [],
     rings: [],
     popups: [],
@@ -198,6 +258,7 @@ export function createGameState(options = {}) {
     simTime: 0,
     roundTime: 0,
     podTimer: 12,
+    cometTimer: 20,
     sunCharge: 0,
     flarePhase: 'idle', // 'idle' | 'telegraph' | 'sweeping'
     flareTimer: 0,
@@ -207,6 +268,11 @@ export function createGameState(options = {}) {
     hitstop: 0,
     slowMoTimer: 0,
     timeScale: 1,
+    cameraZoom: 1,
+    cameraTargetZoom: 1,
+    cameraFocus: { x: WORLD_W / 2, y: WORLD_H / 2 },
+    cameraFocusTimer: 0,
+    rematchVotes: [],
     phase: 'lobby', // 'lobby' | 'countdown' | 'playing' | 'paused' | 'draft' | 'gameover'
     countdown: 0,
     bannerTimer: 0,
@@ -219,7 +285,7 @@ export function createGameState(options = {}) {
   return state;
 }
 
-/** Rebuild the solar system for a new round while keeping scores, cards, and connections. */
+/** Rebuild the solar system for a new round while keeping scores, cards, stats, and connections. */
 export function prepareNextRound(state, nextSeed, nextMapId, nextMutatorId) {
   const seed = (nextSeed !== undefined ? nextSeed : ((Math.random() * 0xffffffff) >>> 0)) >>> 0;
   const mapId = nextMapId || state.mapId;
@@ -236,14 +302,18 @@ export function prepareNextRound(state, nextSeed, nextMapId, nextMutatorId) {
   state.moons = system.moons;
   state.projectiles = [];
   state.wells = [];
+  state.satellites = [];
+  state.comets = [];
   state.pods = [];
   state.craters = [];
+  state.beams = [];
   state.fx = [];
   state.particles = [];
   state.rings = [];
   state.popups = [];
   state.roundTime = 0;
   state.podTimer = 11;
+  state.cometTimer = 18;
   state.sunCharge = 0;
   state.flarePhase = 'idle';
   state.flareTimer = 0;
@@ -252,6 +322,11 @@ export function prepareNextRound(state, nextSeed, nextMapId, nextMutatorId) {
   state.slowMoTimer = 0;
   state.timeScale = 1;
   state.hitstop = 0;
+  state.cameraTargetZoom = 1;
+  state.cameraFocusTimer = 0;
+  state.wegoSubPhase = 'plan';
+  state.planTimer = WEGO_PLAN_SECONDS;
+  state.execTimer = 0;
   state.roundNumber += 1;
 
   const defaultAngles = [-Math.PI * 0.62, -Math.PI * 0.38];
@@ -266,6 +341,7 @@ export function prepareNextRound(state, nextSeed, nextMapId, nextMutatorId) {
     t.energy = t.maxEnergy;
     t.fuel = WALK_FUEL_MAX;
     t.moveDir = 0;
+    t.lockedIn = false;
     t.cooldown = 0;
     t.shieldTimer = 0;
     t.shieldCd = 0;
@@ -301,18 +377,29 @@ export function applyUpgradeChoice(state, playerId, cardId, hooks = {}) {
   }
   pushEvent(state, hooks, { type: 'upgrade', playerId, card: valid });
   prepareNextRound(state);
-  startCountdown(state, 2.2);
+  startCountdown(state, 2.0);
   hooks.onDraftComplete?.(playerId, valid);
   return true;
 }
 
+/** Launch simultaneous volley in WeGo mode! */
+function launchWeGoVolley(state, hooks = {}) {
+  state.wegoSubPhase = 'execute';
+  state.execTimer = WEGO_EXEC_MAX_SECONDS;
+  for (const t of state.turrets) {
+    t.lockedIn = false;
+    t.moveDir = 0;
+    // Guarantee enough energy to launch chosen weapon (fall back to Plasma if short).
+    const w = WEAPONS[t.weapon || 0] || WEAPONS[0];
+    if (t.energy < w.cost) t.weapon = 0;
+    t.cooldown = 0;
+    fireTurret(state, t, hooks, true);
+  }
+  pushEvent(state, hooks, { type: 'wego-fire' });
+}
+
 /**
  * Apply one parsed controller packet from either transport (P2P or WS relay).
- * Packet shapes:
- *   { t:'aim', a:<rad> } | { t:'power', p:<0..1> } | { t:'fire' } |
- *   { t:'move', d:<-1|0|1> } | { t:'weapon', w:<0..3> } |
- *   { t:'shield' } | { t:'ability' } | { t:'ping', on:<bool> } |
- *   { t:'upgrade', c:<cardId> }
  */
 export function applyControllerInput(state, playerId, msg, hooks = {}) {
   if (!msg || typeof msg !== 'object') return false;
@@ -322,7 +409,6 @@ export function applyControllerInput(state, playerId, msg, hooks = {}) {
   switch (msg.t) {
     case 'hello':
       return true;
-    // Number.isFinite (not typeof) guards against NaN/Infinity poisoning physics.
     case 'aim':
       if (Number.isFinite(msg.a)) {
         turret.aim = msg.a;
@@ -356,9 +442,53 @@ export function applyControllerInput(state, playerId, msg, hooks = {}) {
       return triggerMidFlightAbility(state, turret, hooks);
     case 'upgrade':
       return applyUpgradeChoice(state, playerId, msg.c, hooks);
+    case 'emote': {
+      const text = typeof msg.m === 'string' ? msg.m.trim().slice(0, 18).toUpperCase() : '';
+      if (!text) return false;
+      state.emotes = state.emotes.filter((e) => e.playerId !== playerId);
+      state.emotes.push({ playerId, text, life: 2.6, maxLife: 2.6 });
+      pushEvent(state, hooks, { type: 'emote', playerId, text });
+      return true;
+    }
+    case 'rematch': {
+      if (state.phase !== 'gameover') return false;
+      if (!state.rematchVotes.includes(playerId)) state.rematchVotes.push(playerId);
+      const needsTwo = !state.turrets[0].isBot && !state.turrets[1].isBot && state.turrets[1].connected;
+      if (!needsTwo || state.rematchVotes.length >= 2) {
+        state.rematchVotes = [];
+        resetMatch(state, true);
+        startCountdown(state, 2);
+        hooks.onRematch?.();
+      } else {
+        pushEvent(state, hooks, { type: 'rematch-vote', playerId, count: state.rematchVotes.length });
+      }
+      return true;
+    }
+    case 'lock':
+      if (state.phase === 'playing' && state.turnMode === 'wego' && state.wegoSubPhase === 'plan') {
+        turret.lockedIn = true;
+        pushEvent(state, hooks, { type: 'lock', playerId });
+        if (state.turrets[0].lockedIn && state.turrets[1].lockedIn) {
+          launchWeGoVolley(state, hooks);
+        }
+        return true;
+      }
+      return false;
     case 'fire':
-      // For special weapons (Cluster / Seismic / Anomaly), pressing fire while an
-      // armed shot is mid-flight triggers its 2nd-tap skill ability!
+      // In WeGo Planning phase, pressing FIRE locks in your secret shot!
+      if (state.phase === 'playing' && state.turnMode === 'wego' && state.wegoSubPhase === 'plan') {
+        turret.lockedIn = true;
+        pushEvent(state, hooks, { type: 'lock', playerId });
+        if (state.turrets[0].lockedIn && state.turrets[1].lockedIn) {
+          launchWeGoVolley(state, hooks);
+        }
+        return true;
+      }
+      // In WeGo Execute phase, pressing FIRE triggers mid-flight abilities only.
+      if (state.phase === 'playing' && state.turnMode === 'wego' && state.wegoSubPhase === 'execute') {
+        return triggerMidFlightAbility(state, turret, hooks);
+      }
+      // Real-time duel: special weapons trigger 2nd-tap mid-flight ability before firing again.
       if (state.ruleset === 'duel' && tryTriggerSpecialMidFlight(state, turret, hooks)) {
         return true;
       }
@@ -372,25 +502,23 @@ export function applyControllerInput(state, playerId, msg, hooks = {}) {
 export function activateShield(state, turret, hooks = {}) {
   if (state.phase !== 'playing') return false;
   if (turret.shieldCd > 0 || turret.shieldTimer > 0) return false;
-  turret.shieldTimer = SHIELD_DURATION + (hasCard(turret, 'parry') ? 0.12 : 0);
+  turret.shieldTimer = SHIELD_DURATION + (hasCard(turret, 'parry') ? 0.14 : 0);
   turret.shieldCd = SHIELD_COOLDOWN * (hasCard(turret, 'parry') ? 0.6 : 1);
   spawnRing(state, turret.x, turret.y, 46, '#7ce8ff', 0.35, 3);
   pushEvent(state, hooks, { type: 'shield', playerId: turret.id, x: turret.x, y: turret.y });
   return true;
 }
 
-/** Trigger mid-flight special only for active armed non-Plasma projectiles. */
 function tryTriggerSpecialMidFlight(state, turret, hooks = {}) {
   for (let i = state.projectiles.length - 1; i >= 0; i--) {
     const p = state.projectiles[i];
     if (p.owner !== turret.id || p.abilityUsed || p.isChild || p.age < 0.14) continue;
-    if (p.weapon === 0) continue; // Plasma keeps rapid-fire on FIRE button; use ability/cooldown for retro!
+    if (p.weapon === 0) continue;
     return executeProjectileAbility(state, p, i, hooks);
   }
   return false;
 }
 
-/** Explicitly trigger mid-flight ability on the newest armed projectile (any weapon). */
 export function triggerMidFlightAbility(state, turret, hooks = {}) {
   if (state.phase !== 'playing') return false;
   for (let i = state.projectiles.length - 1; i >= 0; i--) {
@@ -401,10 +529,51 @@ export function triggerMidFlightAbility(state, turret, hooks = {}) {
   return false;
 }
 
+function deployOrbiterSatellite(state, p, idx, hooks = {}) {
+  const { sun } = state.system;
+  const owner = state.turrets[p.owner - 1];
+  const w = WEAPONS[4];
+  const dx = p.x - sun.x;
+  const dy = p.y - sun.y;
+  const orbitR = Math.max(state.grazeR + 28, Math.min(410, Math.hypot(dx, dy)));
+  const ang = Math.atan2(dy, dx);
+  // Angular momentum sign decides CW vs CCW circular orbit!
+  const cross = dx * p.vy - dy * p.vx;
+  const dir = cross >= 0 ? 1 : -1;
+  const omega = dir * (225 / orbitR);
+  const extraShots = owner && hasCard(owner, 'satlink') ? 2 : 0;
+
+  // Keep max 2 active satellites per player
+  const existing = state.satellites.filter((s) => s.owner === p.owner);
+  if (existing.length >= 2) {
+    const oldestId = existing[0].id;
+    state.satellites = state.satellites.filter((s) => s.id !== oldestId);
+  }
+
+  state.satellites.push({
+    id: state.nextProjId++,
+    owner: p.owner,
+    orbitR,
+    angle: ang,
+    omega,
+    x: sun.x + Math.cos(ang) * orbitR,
+    y: sun.y + Math.sin(ang) * orbitR,
+    life: w.satLife,
+    maxLife: w.satLife,
+    fireCd: 1.0,
+    shotsLeft: w.satShots + extraShots,
+    fastCharge: !!(owner && hasCard(owner, 'satlink')),
+  });
+  state.projectiles.splice(idx, 1);
+  spawnRing(state, p.x, p.y, 54, '#34d399', 0.45, 3);
+  spawnPopup(state, p.x, p.y - 22, 'ORBITER LOCKED!', '#34d399', 1.0);
+  pushEvent(state, hooks, { type: 'sat-deploy', playerId: p.owner, x: p.x, y: p.y });
+  return true;
+}
+
 function executeProjectileAbility(state, p, idx, hooks = {}) {
   p.abilityUsed = true;
   if (p.weapon === 1 && !p.splitDone) {
-    // Cluster Split!
     p.splitDone = true;
     const children = splitClusterProjectile(p, () => state.nextProjId++);
     state.projectiles.splice(idx, 1, ...children);
@@ -413,7 +582,6 @@ function executeProjectileAbility(state, p, idx, hooks = {}) {
     return true;
   }
   if (p.weapon === 3) {
-    // Deploy Singularity Gravity Well!
     const w = WEAPONS[3];
     state.wells.push({
       id: state.nextProjId++,
@@ -430,13 +598,14 @@ function executeProjectileAbility(state, p, idx, hooks = {}) {
     pushEvent(state, hooks, { type: 'well', playerId: p.owner, x: p.x, y: p.y });
     return true;
   }
+  if (p.weapon === 4) {
+    return deployOrbiterSatellite(state, p, idx, hooks);
+  }
   if (p.weapon === 2) {
-    // Seismic Airburst Shockwave!
     const w = WEAPONS[2];
     const burstR = w.splashR * (p.hasCraterCard ? 1.35 : 1.15);
     state.projectiles.splice(idx, 1);
     applySplashDamage(state, p.x, p.y, p, burstR, w.splashDmg * 1.1, hooks);
-    // Shove other projectiles away
     for (const other of state.projectiles) {
       const dx = other.x - p.x;
       const dy = other.y - p.y;
@@ -453,7 +622,6 @@ function executeProjectileAbility(state, p, idx, hooks = {}) {
     return true;
   }
   if (p.weapon === 0) {
-    // Plasma Retro-Drop Brake!
     p.vx *= 0.56;
     p.vy *= 0.56;
     spawnRing(state, p.x, p.y, 34, '#7cc4ff', 0.3, 2.5);
@@ -465,9 +633,9 @@ function executeProjectileAbility(state, p, idx, hooks = {}) {
 }
 
 /** Spawn a projectile from `turret` if playing, off cooldown, and has energy (in duel). */
-export function fireTurret(state, turret, hooks = {}) {
+export function fireTurret(state, turret, hooks = {}, bypassWeGoGate = false) {
   if (state.phase !== 'playing') return null;
-  if (turret.cooldown > 0) return null;
+  if (!bypassWeGoGate && turret.cooldown > 0) return null;
 
   const weaponId = state.ruleset === 'duel' ? (turret.weapon || 0) : 0;
   const weapon = WEAPONS[weaponId] || WEAPONS[0];
@@ -479,13 +647,13 @@ export function fireTurret(state, turret, hooks = {}) {
 
   turret.cooldown = FIRE_COOLDOWN;
   turret.recoil = 1.0;
+  turret.stats.shots += 1;
 
   const proj = createProjectile(turret, state.system, state.simTime, weaponId, {
     id: state.nextProjId++,
   });
   state.projectiles.push(proj);
 
-  // Record a preview ghost of the fired arc so players can walk shots in!
   const enemy = state.turrets[turret.id === 1 ? 1 : 0];
   const ghost = computeTrajectoryPreview(
     turret,
@@ -500,7 +668,6 @@ export function fireTurret(state, turret, hooks = {}) {
   );
   turret.lastShotPoints = ghost.points;
 
-  // Twin Salvo upgrade card launches a companion micro-shell slightly behind.
   if (state.ruleset === 'duel' && hasCard(turret, 'twin')) {
     const originalAim = turret.aim;
     turret.aim = originalAim + (turret.id === 1 ? 0.045 : -0.045);
@@ -515,12 +682,11 @@ export function fireTurret(state, turret, hooks = {}) {
     turret.aim = originalAim;
   }
 
-  // Muzzle blast particles
   const mx = turret.x + Math.cos(turret.aim) * 44;
   const my = turret.y + Math.sin(turret.aim) * 44;
-  for (let i = 0; i < 6; i++) {
-    const spread = (Math.random() - 0.5) * 0.6;
-    const sp = 90 + Math.random() * 140;
+  for (let i = 0; i < 7; i++) {
+    const spread = (Math.random() - 0.5) * 0.65;
+    const sp = 95 + Math.random() * 145;
     spawnParticle(
       state,
       mx,
@@ -528,7 +694,7 @@ export function fireTurret(state, turret, hooks = {}) {
       Math.cos(turret.aim + spread) * sp,
       Math.sin(turret.aim + spread) * sp,
       weapon.color,
-      0.22 + Math.random() * 0.14,
+      0.24 + Math.random() * 0.16,
       2.6,
     );
   }
@@ -550,25 +716,25 @@ export function startCountdown(state, seconds = 3) {
   state.countdown = seconds;
 }
 
-/**
- * Score a turret hit, clear live projectiles, and advance the phase machine.
- * Hooks allow the UI layer to display banners without coupling DOM into state.
- */
+/** Score a turret hit, clear live projectiles, and advance the phase machine. */
 export function resolveTurretHit(state, targetTurret, proj, hooks = {}) {
   if (state.phase !== 'playing') return null;
   const shooter = state.turrets[proj.owner - 1];
   if (!shooter) return null;
 
-  const points = proj.boosted ? (state.system.grazeMult || 2) : 1;
+  const isOrbitalKill = (proj.orbitTier || 0) >= 2;
+  const points = (proj.boosted || isOrbitalKill) ? (state.system.grazeMult || 2) : 1;
   shooter.score += points;
   targetTurret.flash = 0.8;
   state.projectiles = [];
-  state.shake = Math.min(24, state.shake + 14);
-  state.hitstop = 0.055;
-  spawnExplosion(state, targetTurret.x, targetTurret.y, shooter.color, 34, 290, 4.5, 95);
+  state.shake = Math.min(26, state.shake + 15);
+  state.hitstop = 0.06;
+  triggerCameraFocus(state, targetTurret.x, targetTurret.y, 1.18, 1.1);
+  spawnExplosion(state, targetTurret.x, targetTurret.y, shooter.color, 38, 310, 4.8, 105);
 
   if (shooter.score >= WIN_SCORE) {
     state.phase = 'gameover';
+    state.rematchVotes = [];
     pushEvent(state, hooks, { type: 'match-win', winnerId: shooter.id, boosted: !!proj.boosted, points });
     hooks.onGameOver?.(shooter, proj, points);
     return { type: 'gameover', shooter, points };
@@ -601,6 +767,17 @@ export function resolveTurretHit(state, targetTurret, proj, hooks = {}) {
   return { type: 'score', shooter, points };
 }
 
+function computeShotMultiplier(state, proj) {
+  const shooter = state.turrets[proj.owner - 1];
+  let mult = 1;
+  if (proj.boosted) mult *= (state.system.grazeMult || 2);
+  if (proj.bounced) mult *= 1.25;
+  const orbitTier = proj.orbitTier || 0;
+  if (orbitTier >= 2) mult *= (shooter && hasCard(shooter, 'kepler') ? 2.6 : 2.1);
+  else if (orbitTier === 1) mult *= (shooter && hasCard(shooter, 'kepler') ? 1.5 : 1.25);
+  return mult;
+}
+
 function applyDamageToTurret(state, target, amount, proj, hooks, isDirect = true) {
   if (state.phase !== 'playing') return false;
   if (state.ruleset === 'classic') {
@@ -612,24 +789,45 @@ function applyDamageToTurret(state, target, amount, proj, hooks, isDirect = true
   const dmg = Math.max(1, Math.round(amount));
   target.hp = Math.max(0, target.hp - dmg);
   target.flash = isDirect ? 0.8 : 0.45;
-  state.shake = Math.min(22, state.shake + (isDirect ? 10 : 5));
-  if (isDirect) state.hitstop = Math.max(state.hitstop, proj.boosted ? 0.06 : 0.035);
+  state.shake = Math.min(24, state.shake + (isDirect ? 11 : 5));
 
-  const color = proj.boosted ? '#ffd166' : (state.turrets[proj.owner - 1]?.color || '#ff6b6b');
-  spawnPopup(
-    state,
-    target.x,
-    target.y - 34,
-    proj.boosted ? `-${dmg} SOLAR!` : `-${dmg}`,
-    color,
-    1.15,
-  );
+  const shooter = state.turrets[proj.owner - 1];
+  if (shooter && shooter.id !== target.id) {
+    if (isDirect) shooter.stats.hits += 1;
+    if (dmg > shooter.stats.maxShotDmg) shooter.stats.maxShotDmg = dmg;
+    if ((proj.orbitTier || 0) >= 1) shooter.stats.orbits += 1;
+    if (isDirect && hasCard(shooter, 'novacore')) {
+      target.energy = Math.max(0, target.energy - 1.2);
+      spawnPopup(state, target.x, target.y - 52, 'EMP DRAIN!', '#b98cff', 0.9);
+    }
+  }
+
+  if (isDirect) {
+    state.hitstop = Math.max(state.hitstop, (proj.boosted || (proj.orbitTier || 0) >= 2) ? 0.065 : 0.035);
+    if (proj.boosted || (proj.orbitTier || 0) >= 2) {
+      triggerCameraFocus(state, target.x, target.y, 1.15, 0.7);
+    }
+  }
+
+  const color = (proj.orbitTier || 0) >= 2
+    ? '#7ce8ff'
+    : proj.boosted
+      ? '#ffd166'
+      : (shooter?.color || '#ff6b6b');
+  const tag = (proj.orbitTier || 0) >= 2
+    ? `-${dmg} 360° KEPLER!`
+    : proj.boosted
+      ? `-${dmg} SOLAR!`
+      : (proj.orbitTier === 1 ? `-${dmg} SLINGSHOT!` : `-${dmg}`);
+  spawnPopup(state, target.x, target.y - 34, tag, color, 1.25);
+
   pushEvent(state, hooks, {
     type: 'hit',
     targetId: target.id,
     shooterId: proj.owner,
     damage: dmg,
     boosted: !!proj.boosted,
+    orbitTier: proj.orbitTier || 0,
     x: target.x,
     y: target.y,
   });
@@ -642,7 +840,7 @@ function applyDamageToTurret(state, target, amount, proj, hooks, isDirect = true
 }
 
 function applySplashDamage(state, x, y, proj, splashR, baseSplashDmg, hooks) {
-  const mult = (proj.boosted ? (state.system.grazeMult || 2) : 1) * (proj.bounced ? 1.25 : 1);
+  const mult = computeShotMultiplier(state, proj);
   for (const turret of state.turrets) {
     if (turret.shieldTimer > 0) continue;
     const d = Math.hypot(turret.x - x, turret.y - y);
@@ -660,6 +858,27 @@ function currentGravMult(state) {
   return 1.0 + Math.min(0.65, (state.roundTime - SUDDEN_DEATH_TIME) * 0.015);
 }
 
+function spawnComet(state) {
+  const fromLeft = Math.random() < 0.5;
+  const fromTop = Math.random() < 0.5;
+  const x = fromLeft ? -40 : WORLD_W + 40;
+  const y = fromTop ? 90 + Math.random() * 180 : WORLD_H - 90 - Math.random() * 180;
+  const tx = WORLD_W * (0.42 + Math.random() * 0.16);
+  const ty = WORLD_H * (fromTop ? 0.62 : 0.38);
+  const ang = Math.atan2(ty - y, tx - x);
+  const speed = 265 + Math.random() * 55;
+  state.comets.push({
+    id: state.nextProjId++,
+    x,
+    y,
+    vx: Math.cos(ang) * speed,
+    vy: Math.sin(ang) * speed,
+    r: 14,
+    life: 11,
+    trail: [],
+  });
+}
+
 /** Step AI Bot controller when enabled for a turret. */
 export function stepBot(state, bot, enemy, dt, hooks = {}) {
   if (!bot.isBot || !enemy) return;
@@ -672,28 +891,26 @@ export function stepBot(state, bot, enemy, dt, hooks = {}) {
   }
   if (state.phase !== 'playing') return;
 
-  // Defensive Shield Check: pop shield if an enemy projectile threatens!
+  // Defensive Shield Check
   if (bot.shieldCd <= 0 && bot.shieldTimer <= 0) {
     for (const p of state.projectiles) {
       if (p.owner === bot.id) continue;
-      const d = Math.hypot(p.x - bot.x, p.y - bot.y);
-      if (d < 95) {
+      if (Math.hypot(p.x - bot.x, p.y - bot.y) < 95) {
         activateShield(state, bot, hooks);
         break;
       }
     }
   }
 
-  // Crawl toward sun-facing / enemy-facing hemisphere when spun away.
-  const toSunX = state.sun.x - bot.x;
-  const toSunY = state.sun.y - bot.y;
-  const nx = Math.cos(bot.normalAngle);
-  const ny = Math.sin(bot.normalAngle);
-  const facing = nx * toSunX + ny * toSunY;
-  if (facing < -10 && bot.fuel > 0.25) {
-    bot.moveDir = (bot.id === 1 ? 1 : -1);
+  // Crawl into eclipse shadow during flare telegraph, otherwise toward sun-facing hemisphere
+  const inShadow = isInSolarShadow(bot.x, bot.y, bot.planet, state.sun);
+  if (state.flarePhase === 'telegraph' || state.flarePhase === 'sweeping') {
+    bot.moveDir = !inShadow && bot.fuel > 0.15 ? 1 : 0;
   } else {
-    bot.moveDir = 0;
+    const toSunX = state.sun.x - bot.x;
+    const toSunY = state.sun.y - bot.y;
+    const facing = Math.cos(bot.normalAngle) * toSunX + Math.sin(bot.normalAngle) * toSunY;
+    bot.moveDir = facing < -10 && bot.fuel > 0.25 ? (bot.id === 1 ? 1 : -1) : 0;
   }
 
   // Mid-flight special trigger for bot
@@ -701,29 +918,33 @@ export function stepBot(state, bot, enemy, dt, hooks = {}) {
     const p = state.projectiles[i];
     if (p.owner === bot.id && !p.abilityUsed && !p.isChild && p.age > 0.45) {
       const d = Math.hypot(enemy.x - p.x, enemy.y - p.y);
-      if (p.weapon === 1 && d < 240) {
-        executeProjectileAbility(state, p, i, hooks);
-      } else if (p.weapon === 2 && d < 92) {
-        executeProjectileAbility(state, p, i, hooks);
-      } else if (p.weapon === 3 && d < 210 && d > 95) {
-        executeProjectileAbility(state, p, i, hooks);
-      }
+      if (p.weapon === 1 && d < 240) executeProjectileAbility(state, p, i, hooks);
+      else if (p.weapon === 2 && d < 92) executeProjectileAbility(state, p, i, hooks);
+      else if (p.weapon === 3 && d < 210 && d > 95) executeProjectileAbility(state, p, i, hooks);
+      else if (p.weapon === 4 && p.age > 0.85) executeProjectileAbility(state, p, i, hooks);
     }
   }
 
-  bot.botTimer -= dt;
-  if (bot.botTimer > 0) return;
+  // In WeGo mode: pick aim cleanly once and lock in!
+  if (state.turnMode === 'wego') {
+    if (state.wegoSubPhase !== 'plan' || bot.lockedIn) return;
+    if (state.planTimer > WEGO_PLAN_SECONDS - 1.1) return;
+  } else {
+    bot.botTimer -= dt;
+    if (bot.botTimer > 0) return;
+  }
 
   const diff = bot.botDifficulty || 'kepler';
   const interval = diff === 'cadet' ? 1.5 : diff === 'nemesis' ? 0.55 : 0.95;
-  const scatter = diff === 'cadet' ? 0.22 : diff === 'nemesis' ? 0.035 : 0.095;
+  const scatter = diff === 'cadet' ? 0.22 : diff === 'nemesis' ? 0.032 : 0.09;
   bot.botTimer = interval * (0.8 + Math.random() * 0.4);
 
-  if (bot.cooldown > 0 || bot.energy < 1.0) return;
+  if (state.turnMode !== 'wego' && (bot.cooldown > 0 || bot.energy < 1.0)) return;
 
-  // Choose weapon affordably
   let chosenWeapon = 0;
-  if (bot.energy >= 2.0 && Math.random() < 0.35) {
+  if (bot.energy >= 2.5 && state.satellites.filter((s) => s.owner === bot.id).length === 0 && Math.random() < 0.28) {
+    chosenWeapon = 4;
+  } else if (bot.energy >= 2.0 && Math.random() < 0.32) {
     chosenWeapon = Math.random() < 0.55 ? 2 : 3;
   } else if (bot.energy >= 1.5 && Math.random() < 0.35) {
     chosenWeapon = 1;
@@ -756,7 +977,7 @@ export function stepBot(state, bot, enemy, dt, hooks = {}) {
       );
       if (res.endReason === 'planet' && res.stepsSimulated < 18) continue;
       if (res.endReason === 'sun') continue;
-      const scoreDist = res.closestEnemyDist - (res.boosted ? 22 : 0);
+      const scoreDist = res.closestEnemyDist - (res.boosted ? 24 : 0) - (res.orbitTier ? 18 : 0);
       if (scoreDist < best.dist) {
         best = { dist: scoreDist, aim: bot.aim, power: pwr, boosted: res.boosted };
       }
@@ -765,7 +986,16 @@ export function stepBot(state, bot, enemy, dt, hooks = {}) {
 
   bot.aim = best.aim + (Math.random() - 0.5) * scatter;
   bot.power = Math.max(0.15, Math.min(0.98, best.power + (Math.random() - 0.5) * scatter * 0.5));
-  if (best.dist < 190 || facing > -20) {
+
+  if (state.turnMode === 'wego') {
+    bot.lockedIn = true;
+    if (state.turrets[0].lockedIn && state.turrets[1].lockedIn) {
+      launchWeGoVolley(state, hooks);
+    }
+    return;
+  }
+
+  if (best.dist < 190 || !inShadow) {
     fireTurret(state, bot, hooks);
   } else {
     bot.aim = savedAim;
@@ -775,12 +1005,8 @@ export function stepBot(state, bot, enemy, dt, hooks = {}) {
 
 /** Advance the entire world by one fixed timestep dt. */
 export function stepWorld(state, realDt, hooks = {}) {
-  // Handle brief impact hitstop cleanly without breaking fixed test steps.
-  if (state.hitstop > 0) {
-    state.hitstop = Math.max(0, state.hitstop - realDt);
-  }
+  if (state.hitstop > 0) state.hitstop = Math.max(0, state.hitstop - realDt);
 
-  // Slow-mo kill-cam decay.
   if (state.slowMoTimer > 0) {
     state.slowMoTimer = Math.max(0, state.slowMoTimer - realDt);
     state.timeScale = 0.34;
@@ -788,9 +1014,17 @@ export function stepWorld(state, realDt, hooks = {}) {
     state.timeScale = 1.0;
   }
 
-  const dt = realDt * (state.hitstop > 0 ? 0.12 : state.timeScale);
+  // Smooth cinematic camera zoom spring
+  if (state.cameraFocusTimer > 0) {
+    state.cameraFocusTimer = Math.max(0, state.cameraFocusTimer - realDt);
+    if (state.cameraFocusTimer <= 0) state.cameraTargetZoom = 1.0;
+  }
+  state.cameraZoom += (state.cameraTargetZoom - state.cameraZoom) * Math.min(1, realDt * 6);
 
-  // Visual particles, rings, popups, shake always animate smoothly.
+  // In WeGo Planning phase, slow orbital drift gently so players can plot curves!
+  const wegoSlow = (state.phase === 'playing' && state.turnMode === 'wego' && state.wegoSubPhase === 'plan') ? 0.18 : 1.0;
+  const dt = realDt * (state.hitstop > 0 ? 0.12 : state.timeScale) * wegoSlow;
+
   if (state.shake > 0) state.shake = Math.max(0, state.shake - realDt * 34);
   for (const p of state.particles) {
     p.x += p.vx * realDt;
@@ -802,33 +1036,36 @@ export function stepWorld(state, realDt, hooks = {}) {
   state.particles = state.particles.filter((p) => p.life > 0);
   for (const r of state.rings) r.life -= realDt;
   state.rings = state.rings.filter((r) => r.life > 0);
+  for (const b of state.beams) b.life -= realDt;
+  state.beams = state.beams.filter((b) => b.life > 0);
+  for (const e of state.emotes) e.life -= realDt;
+  state.emotes = state.emotes.filter((e) => e.life > 0);
   for (const pop of state.popups) {
     pop.y += pop.vy * realDt;
     pop.life -= realDt;
   }
   state.popups = state.popups.filter((pop) => pop.life > 0);
 
-  // Solar system runs on rails in EVERY phase.
   state.simTime += dt;
   updateBodies(state);
 
   for (const t of state.turrets) {
-    if (t.cooldown > 0) t.cooldown = Math.max(0, t.cooldown - dt);
-    if (t.flash > 0) t.flash = Math.max(0, t.flash - dt);
-    if (t.recoil > 0) t.recoil = Math.max(0, t.recoil - dt * 3.8);
-    if (t.shieldTimer > 0) t.shieldTimer = Math.max(0, t.shieldTimer - dt);
-    if (t.shieldCd > 0) t.shieldCd = Math.max(0, t.shieldCd - dt);
+    if (t.cooldown > 0) t.cooldown = Math.max(0, t.cooldown - realDt);
+    if (t.flash > 0) t.flash = Math.max(0, t.flash - realDt);
+    if (t.recoil > 0) t.recoil = Math.max(0, t.recoil - realDt * 3.8);
+    if (t.shieldTimer > 0) t.shieldTimer = Math.max(0, t.shieldTimer - realDt);
+    if (t.shieldCd > 0) t.shieldCd = Math.max(0, t.shieldCd - realDt);
 
     if (state.ruleset === 'duel') {
       const regenMult = hasCard(t, 'capacitor') ? 1.45 : 1.0;
-      t.energy = Math.min(t.maxEnergy, t.energy + ENERGY_REGEN * regenMult * dt);
+      t.energy = Math.min(t.maxEnergy, t.energy + ENERGY_REGEN * regenMult * realDt);
 
       const walkMult = hasCard(t, 'boots') ? 1.8 : 1.0;
       if (t.moveDir !== 0 && t.fuel > 0) {
-        t.anchorAngle += t.moveDir * WALK_SPEED * walkMult * dt;
-        t.fuel = Math.max(0, t.fuel - WALK_FUEL_DRAIN * (hasCard(t, 'boots') ? 0.55 : 1) * dt);
+        t.anchorAngle += t.moveDir * WALK_SPEED * walkMult * realDt;
+        t.fuel = Math.max(0, t.fuel - WALK_FUEL_DRAIN * (hasCard(t, 'boots') ? 0.55 : 1) * realDt);
       } else if (t.moveDir === 0) {
-        t.fuel = Math.min(WALK_FUEL_MAX, t.fuel + WALK_FUEL_REGEN * (hasCard(t, 'boots') ? 1.7 : 1) * dt);
+        t.fuel = Math.min(WALK_FUEL_MAX, t.fuel + WALK_FUEL_REGEN * (hasCard(t, 'boots') ? 1.7 : 1) * realDt);
       }
     }
   }
@@ -847,7 +1084,6 @@ export function stepWorld(state, realDt, hooks = {}) {
     }
   }
 
-  // Draft timer auto-pick
   if (state.phase === 'draft') {
     stepBot(state, state.turrets[0], state.turrets[1], realDt, hooks);
     stepBot(state, state.turrets[1], state.turrets[0], realDt, hooks);
@@ -864,18 +1100,47 @@ export function stepWorld(state, realDt, hooks = {}) {
     if (state.countdown <= 0) {
       state.countdown = 0;
       state.phase = 'playing';
+      if (state.turnMode === 'wego') {
+        state.wegoSubPhase = 'plan';
+        state.planTimer = WEGO_PLAN_SECONDS;
+        state.turrets[0].lockedIn = false;
+        state.turrets[1].lockedIn = false;
+      }
     }
     return;
   }
   if (state.phase !== 'playing') return;
 
+  // Handle WeGo Simultaneous Turn phase transitions
+  if (state.turnMode === 'wego') {
+    if (state.wegoSubPhase === 'plan') {
+      stepBot(state, state.turrets[0], state.turrets[1], realDt, hooks);
+      stepBot(state, state.turrets[1], state.turrets[0], realDt, hooks);
+      state.planTimer -= realDt;
+      if (state.planTimer <= 0) {
+        launchWeGoVolley(state, hooks);
+      }
+      return;
+    }
+    state.execTimer -= realDt;
+    if (state.execTimer <= 0 || (state.projectiles.length === 0 && state.execTimer < WEGO_EXEC_MAX_SECONDS - 0.6)) {
+      state.wegoSubPhase = 'plan';
+      state.planTimer = WEGO_PLAN_SECONDS;
+      state.turrets[0].lockedIn = false;
+      state.turrets[1].lockedIn = false;
+      // Refresh energy generously between tactical volleys
+      for (const t of state.turrets) t.energy = Math.min(t.maxEnergy, t.energy + 1.4);
+      return;
+    }
+  }
+
   state.roundTime += dt;
 
-  // Step Bot AI players
+  // Step Bot AI
   stepBot(state, state.turrets[0], state.turrets[1], dt, hooks);
   stepBot(state, state.turrets[1], state.turrets[0], dt, hooks);
 
-  // Supply Pods & Solar Flare cadence (duel mode)
+  // Supply Pods, Halley Comets, Satellites & Solar Flares (duel mode)
   if (state.ruleset === 'duel') {
     state.podTimer -= dt;
     if (state.podTimer <= 0 && state.pods.length < 2) {
@@ -893,7 +1158,77 @@ export function stepWorld(state, realDt, hooks = {}) {
       });
     }
 
-    // Solar Storm mutator builds ambient flare charge
+    state.cometTimer -= dt;
+    if (state.cometTimer <= 0 && state.comets.length < 1) {
+      state.cometTimer = 24;
+      spawnComet(state);
+    }
+
+    // Integrate Halley Comets under central sun pull
+    const liveComets = [];
+    for (const cm of state.comets) {
+      const g = gravityAt(state.system, cm.x, cm.y, state.simTime, null, 0.45);
+      cm.vx += g.ax * dt;
+      cm.vy += g.ay * dt;
+      cm.x += cm.vx * dt;
+      cm.y += cm.vy * dt;
+      cm.life -= dt;
+      cm.trail.push({ x: cm.x, y: cm.y });
+      if (cm.trail.length > 32) cm.trail.shift();
+      if (
+        cm.life > 0 &&
+        cm.x > -240 && cm.x < WORLD_W + 240 &&
+        cm.y > -240 && cm.y < WORLD_H + 240 &&
+        Math.hypot(cm.x - state.sun.x, cm.y - state.sun.y) > state.sun.r + cm.r
+      ) {
+        liveComets.push(cm);
+      }
+    }
+    state.comets = liveComets;
+
+    // Step Orbiter Defense Satellites
+    const liveSats = [];
+    for (const sat of state.satellites) {
+      sat.angle += sat.omega * dt;
+      sat.x = state.sun.x + Math.cos(sat.angle) * sat.orbitR;
+      sat.y = state.sun.y + Math.sin(sat.angle) * sat.orbitR;
+      sat.life -= dt;
+      sat.fireCd -= dt;
+
+      if (sat.fireCd <= 0 && sat.shotsLeft > 0) {
+        const enemy = state.turrets[sat.owner === 1 ? 1 : 0];
+        if (enemy && hasSunLineOfSight(sat.x, sat.y, enemy.x, enemy.y, state.sun)) {
+          sat.shotsLeft -= 1;
+          sat.fireCd = sat.fastCharge ? 1.6 : 2.3;
+          spawnBeam(state, sat.x, sat.y, enemy.x, enemy.y, '#34d399', 0.25);
+          pushEvent(state, hooks, {
+            type: 'sat-laser',
+            playerId: sat.owner,
+            x1: sat.x,
+            y1: sat.y,
+            x2: enemy.x,
+            y2: enemy.y,
+          });
+          if (enemy.shieldTimer > 0) {
+            spawnPopup(state, enemy.x, enemy.y - 34, 'LASER BLOCKED!', '#7ce8ff', 0.9);
+            pushEvent(state, hooks, { type: 'parry', playerId: enemy.id, x: enemy.x, y: enemy.y });
+          } else {
+            const killed = applyDamageToTurret(
+              state,
+              enemy,
+              WEAPONS[4].satBoltDmg,
+              { owner: sat.owner, boosted: false, orbitTier: 0 },
+              hooks,
+              true,
+            );
+            if (killed) return;
+          }
+        }
+      }
+      if (sat.life > 0 && sat.shotsLeft > 0) liveSats.push(sat);
+    }
+    state.satellites = liveSats;
+
     if (state.mutatorId === 'solar-storm' && state.flarePhase === 'idle') {
       state.sunCharge += dt * 0.22;
       if (state.sunCharge >= FLARE_CHARGE_MAX) {
@@ -915,7 +1250,6 @@ export function stepWorld(state, realDt, hooks = {}) {
       }
     } else if (state.flarePhase === 'sweeping') {
       state.flareRadius += FLARE_WAVE_SPEED * dt;
-      // Check daylight exposure on each turret as wave passes
       for (let i = 0; i < 2; i++) {
         const bit = 1 << i;
         if (state.flareHitMask & bit) continue;
@@ -923,12 +1257,8 @@ export function stepWorld(state, realDt, hooks = {}) {
         const dSun = Math.hypot(t.x - state.sun.x, t.y - state.sun.y);
         if (Math.abs(dSun - state.flareRadius) < 26) {
           state.flareHitMask |= bit;
-          const nx = Math.cos(t.normalAngle);
-          const ny = Math.sin(t.normalAngle);
-          const toSunX = (state.sun.x - t.x) / dSun;
-          const toSunY = (state.sun.y - t.y) / dSun;
-          const exposure = nx * toSunX + ny * toSunY;
-          if (exposure > 0.12 && t.shieldTimer <= 0) {
+          const shadowed = isInSolarShadow(t.x, t.y, t.planet, state.sun);
+          if (!shadowed && t.shieldTimer <= 0) {
             const killed = applyDamageToTurret(
               state,
               t,
@@ -939,36 +1269,35 @@ export function stepWorld(state, realDt, hooks = {}) {
             );
             if (killed) return;
           } else {
-            spawnPopup(state, t.x, t.y - 30, exposure <= 0.12 ? 'ECLIPSE SAFE' : 'SHIELDED', '#7cc4ff', 0.9);
+            spawnPopup(state, t.x, t.y - 30, shadowed ? 'UMBRA SAFE' : 'SHIELDED', '#7ce8ff', 0.95);
           }
         }
       }
-      if (state.flareRadius > 980) {
-        state.flarePhase = 'idle';
-      }
+      if (state.flareRadius > 980) state.flarePhase = 'idle';
     }
   }
 
   const gravMult = currentGravMult(state);
 
-  // Integrate projectiles + handle auto-splits + sun-graze boosts + slow-mo kill cam
+  // Integrate projectiles + sun graze + orbital loops + auto-splits + kill-cam
   const spawnedChildren = [];
   const keepAfterAuto = [];
   for (let i = 0; i < state.projectiles.length; i++) {
     const p = state.projectiles[i];
     const justBoosted = integrateProjectile(p, state.system, dt, state.simTime, state.wells, gravMult, state.turrets);
+    const ownerTurret = state.turrets[p.owner - 1];
 
     if (justBoosted) {
+      if (ownerTurret) ownerTurret.stats.grazes += 1;
       spawnRing(state, p.x, p.y, 48, '#ffd166', 0.42, 3);
-      spawnPopup(state, p.x, p.y - 24, `${state.system.grazeMult || 2}x SOLAR BOOST!`, '#ffd166', 1.0);
+      spawnPopup(state, p.x, p.y - 24, `${state.system.grazeMult || 2}× SOLAR BOOST!`, '#ffd166', 1.05);
       pushEvent(state, hooks, { type: 'graze', playerId: p.owner, x: p.x, y: p.y });
 
       if (state.ruleset === 'duel') {
-        const owner = state.turrets[p.owner - 1];
-        if (owner && hasCard(owner, 'siphon')) {
-          owner.hp = Math.min(owner.maxHp, owner.hp + 22);
-          owner.energy = Math.min(owner.maxEnergy, owner.energy + 1.2);
-          spawnPopup(state, owner.x, owner.y - 34, '+22 HP SIPHON', '#34d399', 1.0);
+        if (ownerTurret && hasCard(ownerTurret, 'siphon')) {
+          ownerTurret.hp = Math.min(ownerTurret.maxHp, ownerTurret.hp + 22);
+          ownerTurret.energy = Math.min(ownerTurret.maxEnergy, ownerTurret.energy + 1.2);
+          spawnPopup(state, ownerTurret.x, ownerTurret.y - 34, '+22 HP SIPHON', '#34d399', 1.0);
         }
         if (state.flarePhase === 'idle') {
           state.sunCharge += 1;
@@ -982,20 +1311,39 @@ export function stepWorld(state, realDt, hooks = {}) {
       }
     }
 
-    // Slow-mo kill-cam cue when a boosted/lethal shell closes in on enemy turret
-    if (state.ruleset === 'duel' && p.age > 0.7 && p.boosted && state.slowMoTimer <= 0) {
+    // Orbital Loop Style Boosts (180° Half-Orbit / 360° Full Kepler Orbit!)
+    if (state.ruleset === 'duel' && p.justOrbitTier > 0) {
+      const isFull = p.justOrbitTier >= 2;
+      spawnRing(state, p.x, p.y, isFull ? 68 : 42, isFull ? '#7ce8ff' : '#9ad0ff', 0.45, 3);
+      spawnPopup(
+        state,
+        p.x,
+        p.y - 24,
+        isFull ? '360° KEPLER ORBIT! 2.1×' : '180° SLINGSHOT! +25%',
+        isFull ? '#7ce8ff' : '#c4e1ff',
+        1.15,
+      );
+      if (ownerTurret && (isFull || hasCard(ownerTurret, 'kepler'))) {
+        ownerTurret.energy = Math.min(ownerTurret.maxEnergy, ownerTurret.energy + 1.0);
+      }
+      pushEvent(state, hooks, { type: 'orbit-boost', tier: p.justOrbitTier, playerId: p.owner, x: p.x, y: p.y });
+    }
+
+    // Slow-mo kill-cam cue for boosted or full-orbit shots nearing enemy
+    if (state.ruleset === 'duel' && p.age > 0.65 && (p.boosted || (p.orbitTier || 0) >= 2) && state.slowMoTimer <= 0) {
       const enemy = state.turrets[p.owner === 1 ? 1 : 0];
-      if (enemy && enemy.hp <= 80) {
+      if (enemy && enemy.hp <= 85) {
         const rx = enemy.x - p.x;
         const ry = enemy.y - p.y;
         const dist = Math.hypot(rx, ry);
-        if (dist < 88 && rx * p.vx + ry * p.vy > 0) {
+        if (dist < 92 && rx * p.vx + ry * p.vy > 0) {
           state.slowMoTimer = 0.42;
+          triggerCameraFocus(state, enemy.x, enemy.y, 1.16, 0.75);
         }
       }
     }
 
-    // Auto-split cluster after autoSplitTime if still un-split in duel mode
+    // Auto-split cluster after autoSplitTime
     if (
       state.ruleset === 'duel' &&
       p.weapon === 1 &&
@@ -1011,11 +1359,25 @@ export function stepWorld(state, realDt, hooks = {}) {
       continue;
     }
 
+    // Auto-deploy Orbiter satellite after 1.15s in open space if not manually deployed
+    if (
+      state.ruleset === 'duel' &&
+      p.weapon === 4 &&
+      !p.abilityUsed &&
+      !p.isChild &&
+      p.age >= 1.15
+    ) {
+      p.abilityUsed = true;
+      deployOrbiterSatellite(state, p, i, hooks);
+      i--; // spliced current element
+      continue;
+    }
+
     keepAfterAuto.push(p);
   }
   state.projectiles = [...keepAfterAuto, ...spawnedChildren];
 
-  // Supply Pod pickups (shot-through!)
+  // Supply Pod pickups
   if (state.pods.length > 0 && state.projectiles.length > 0) {
     const remainingPods = [];
     for (const pod of state.pods) {
@@ -1044,7 +1406,60 @@ export function stepWorld(state, realDt, hooks = {}) {
     state.pods = remainingPods;
   }
 
-  // Mid-air Projectile-vs-Projectile interception (boosted shots cleave normal shots!)
+  // Halley Comet Shatter!
+  if (state.comets.length > 0 && state.projectiles.length > 0) {
+    const remainingComets = [];
+    for (const cm of state.comets) {
+      let hunter = null;
+      for (const p of state.projectiles) {
+        if (Math.hypot(p.x - cm.x, p.y - cm.y) <= cm.r + PROJ_R + 8) {
+          hunter = state.turrets[p.owner - 1];
+          break;
+        }
+      }
+      if (hunter) {
+        hunter.stats.comets += 1;
+        hunter.hp = Math.min(hunter.maxHp, hunter.hp + 30);
+        hunter.energy = hunter.maxEnergy;
+        hunter.fuel = WALK_FUEL_MAX;
+        spawnExplosion(state, cm.x, cm.y, '#a5f3fc', 32, 260, 4, 88);
+        spawnPopup(state, cm.x, cm.y - 24, 'COMET SHATTER! +30 HP & ⚡', '#a5f3fc', 1.35);
+        state.shake = Math.min(20, state.shake + 7);
+        pushEvent(state, hooks, { type: 'comet-shatter', playerId: hunter.id, x: cm.x, y: cm.y });
+      } else {
+        remainingComets.push(cm);
+      }
+    }
+    state.comets = remainingComets;
+  }
+
+  // Shoot down enemy Orbiter Satellites!
+  if (state.satellites.length > 0 && state.projectiles.length > 0) {
+    const survivingSats = [];
+    const spentProj = new Set();
+    for (const sat of state.satellites) {
+      let killedSat = false;
+      for (let i = 0; i < state.projectiles.length; i++) {
+        const p = state.projectiles[i];
+        if (p.owner === sat.owner || spentProj.has(i)) continue;
+        if (Math.hypot(p.x - sat.x, p.y - sat.y) <= 18 + PROJ_R) {
+          killedSat = true;
+          spentProj.add(i);
+          spawnExplosion(state, sat.x, sat.y, '#34d399', 18, 175, 3, 46);
+          spawnPopup(state, sat.x, sat.y - 18, 'SAT DESTROYED!', '#ffd166', 1.0);
+          pushEvent(state, hooks, { type: 'impact', surface: 'sat', weapon: p.weapon, x: sat.x, y: sat.y });
+          break;
+        }
+      }
+      if (!killedSat) survivingSats.push(sat);
+    }
+    state.satellites = survivingSats;
+    if (spentProj.size > 0) {
+      state.projectiles = state.projectiles.filter((_, i) => !spentProj.has(i));
+    }
+  }
+
+  // Mid-air Projectile-vs-Projectile interception
   if (state.ruleset === 'duel' && state.projectiles.length > 1) {
     const deadIndices = new Set();
     for (let i = 0; i < state.projectiles.length; i++) {
@@ -1055,17 +1470,13 @@ export function stepWorld(state, realDt, hooks = {}) {
         const b = state.projectiles[j];
         if (a.owner === b.owner) continue;
         if (Math.hypot(a.x - b.x, a.y - b.y) <= PROJ_R * 2.5) {
-          if (a.boosted && !b.boosted) {
-            deadIndices.add(j);
-          } else if (b.boosted && !a.boosted) {
-            deadIndices.add(i);
-          } else {
-            deadIndices.add(i);
-            deadIndices.add(j);
-          }
+          if (a.boosted && !b.boosted) deadIndices.add(j);
+          else if (b.boosted && !a.boosted) deadIndices.add(i);
+          else { deadIndices.add(i); deadIndices.add(j); }
           const mx = (a.x + b.x) * 0.5;
           const my = (a.y + b.y) * 0.5;
-          spawnExplosion(state, mx, my, '#fff', 12, 160, 2.8, 36);
+          spawnExplosion(state, mx, my, '#fff', 14, 170, 2.8, 38);
+          spawnPopup(state, mx, my - 16, 'INTERCEPT!', '#fff', 0.85);
           pushEvent(state, hooks, { type: 'intercept', x: mx, y: my });
         }
       }
@@ -1102,6 +1513,8 @@ export function stepWorld(state, realDt, hooks = {}) {
         carveCrater(pl, localAng, cRad, cDepth);
         state.craters.push({ pid: pl.id, ang: localAng, r: cRad, d: cDepth });
         if (state.craters.length > 64) state.craters.shift();
+        const shooter = state.turrets[p.owner - 1];
+        if (shooter) shooter.stats.craters += 1;
       }
       const burstColor = pl ? pl.color : '#a8b8d8';
       const splashR = w.splashR * (p.hasCraterCard ? 1.35 : 1);
@@ -1124,7 +1537,7 @@ export function stepWorld(state, realDt, hooks = {}) {
     if (outcome.hitTurret) {
       const target = outcome.hitTurret;
       if (target.shieldTimer > 0 && state.ruleset === 'duel') {
-        // Shield Block or Mirror Parry Reflect!
+        target.stats.parries += 1;
         if (hasCard(target, 'parry')) {
           const outAngle = Math.atan2(p.y - target.y, p.x - target.x);
           const speed = Math.hypot(p.vx, p.vy) * 1.4;
@@ -1134,9 +1547,9 @@ export function stepWorld(state, realDt, hooks = {}) {
           p.y = target.y + Math.sin(outAngle) * (TURRET_HIT_R + 24);
           p.owner = target.id;
           survivors.push(p);
-          spawnPopup(state, target.x, target.y - 34, 'REFLECTED!', '#7ce8ff', 1.0);
+          spawnPopup(state, target.x, target.y - 34, 'REFLECTED!', '#7ce8ff', 1.05);
         } else {
-          spawnPopup(state, target.x, target.y - 34, 'PARRIED!', '#7ce8ff', 0.9);
+          spawnPopup(state, target.x, target.y - 34, 'PARRIED!', '#7ce8ff', 0.95);
         }
         spawnRing(state, target.x, target.y, 58, '#7ce8ff', 0.35, 4);
         pushEvent(state, hooks, { type: 'parry', playerId: target.id, x: target.x, y: target.y });
@@ -1144,14 +1557,12 @@ export function stepWorld(state, realDt, hooks = {}) {
       }
 
       if (state.ruleset === 'classic') {
-        // Score at most one hit per step; resolveTurretHit clears projectiles and
-        // advances the phase machine, so return immediately to avoid resurrecting them.
         resolveTurretHit(state, target, p, hooks);
         return;
       }
 
       const w = WEAPONS[p.weapon] || WEAPONS[0];
-      const dmg = w.damage * (p.boosted ? (state.system.grazeMult || 2) : 1) * (p.bounced ? 1.25 : 1);
+      const dmg = w.damage * computeShotMultiplier(state, p);
       spawnExplosion(state, p.x, p.y, target.color, 26, 230, 4, 66);
       const killed = applyDamageToTurret(state, target, dmg, p, hooks, true);
       if (killed) return;
@@ -1173,12 +1584,16 @@ export function serializeSnapshot(state, craterOffset = 0) {
     mp: state.mapId,
     mu: state.mutatorId,
     rs: state.ruleset,
+    tm: state.turnMode,
+    ws: state.wegoSubPhase,
+    pt: +state.planTimer.toFixed(2),
     sc: +state.sunCharge.toFixed(2),
     fp: state.flarePhase,
     fr: Math.round(state.flareRadius),
     dl: state.draftLoserId,
     dc: state.draftChoices.map((c) => c.id),
     dt: +state.draftTimer.toFixed(1),
+    rv: state.rematchVotes,
     crLen: state.craters.length,
     cr: state.craters.slice(craterOffset),
     tu: state.turrets.map((t) => ({
@@ -1193,6 +1608,7 @@ export function serializeSnapshot(state, craterOffset = 0) {
       men: t.maxEnergy,
       fu: +t.fuel.toFixed(2),
       w: t.weapon,
+      lk: t.lockedIn ? 1 : 0,
       sh: +t.shieldTimer.toFixed(2),
       shCd: +t.shieldCd.toFixed(2),
       fl: +t.flash.toFixed(2),
@@ -1200,6 +1616,7 @@ export function serializeSnapshot(state, craterOffset = 0) {
       conn: t.connected,
       bot: t.isBot,
       cards: t.cards,
+      stats: t.stats,
     })),
     pr: state.projectiles.map((p) => ({
       id: p.id,
@@ -1210,6 +1627,7 @@ export function serializeSnapshot(state, craterOffset = 0) {
       vx: +p.vx.toFixed(1),
       vy: +p.vy.toFixed(1),
       b: p.boosted ? 1 : 0,
+      ot: p.orbitTier || 0,
       l: +p.life.toFixed(2),
       ag: +p.age.toFixed(2),
       ab: p.abilityUsed ? 1 : 0,
@@ -1219,41 +1637,27 @@ export function serializeSnapshot(state, craterOffset = 0) {
       bc: p.bounced ? 1 : 0,
     })),
     wl: state.wells.map((w) => ({
-      id: w.id,
-      o: w.owner,
-      x: Math.round(w.x),
-      y: Math.round(w.y),
-      gm: w.gm,
-      r: w.r,
-      l: +w.life.toFixed(2),
-      ml: w.maxLife,
+      id: w.id, o: w.owner, x: Math.round(w.x), y: Math.round(w.y),
+      gm: w.gm, r: w.r, l: +w.life.toFixed(2), ml: w.maxLife,
+    })),
+    sa: state.satellites.map((s) => ({
+      id: s.id, o: s.owner, or: Math.round(s.orbitR), a: +s.angle.toFixed(3),
+      om: +s.omega.toFixed(3), l: +s.life.toFixed(2), ml: s.maxLife, sl: s.shotsLeft,
+    })),
+    cm: state.comets.map((c) => ({
+      id: c.id, x: +c.x.toFixed(1), y: +c.y.toFixed(1), vx: +c.vx.toFixed(1), vy: +c.vy.toFixed(1), r: c.r,
     })),
     pd: state.pods.map((pod) => ({
-      id: pod.id,
-      Rx: pod.Rx,
-      Ry: pod.Ry,
-      w: pod.w,
-      phi: pod.phi,
-      r: pod.r,
-      kind: pod.kind,
+      id: pod.id, Rx: pod.Rx, Ry: pod.Ry, w: pod.w, phi: pod.phi, r: pod.r, kind: pod.kind,
     })),
   };
 }
 
-/**
- * Apply an incoming Host snapshot onto a Guest's local state container.
- * Preserves local player's predicted aim/power/weapon while smoothly syncing
- * world time, projectiles (with existing trail continuity!), craters, and events.
- */
+/** Apply an incoming Host snapshot onto a Guest's local state container. */
 export function applySnapshot(state, snap, localPlayerId = 2) {
   if (!snap || snap.t !== 'snap') return;
 
-  // Rebuild solar system if seed/map/mutator changed (new round or initial join).
-  if (
-    snap.sd !== state.seed ||
-    snap.mp !== state.mapId ||
-    snap.mu !== state.mutatorId
-  ) {
+  if (snap.sd !== state.seed || snap.mp !== state.mapId || snap.mu !== state.mutatorId) {
     const fresh = createSolarSystem(snap.sd, undefined, { mapId: snap.mp, mutatorId: snap.mu });
     state.seed = snap.sd;
     state.mapId = snap.mp;
@@ -1264,12 +1668,13 @@ export function applySnapshot(state, snap, localPlayerId = 2) {
     state.planets = fresh.planets;
     state.moons = fresh.moons;
     state.craters = [];
-    for (let i = 0; i < 2; i++) {
-      state.turrets[i].planet = fresh.planets[i];
-    }
+    for (let i = 0; i < 2; i++) state.turrets[i].planet = fresh.planets[i];
   }
 
   state.ruleset = snap.rs || 'duel';
+  state.turnMode = snap.tm === 'wego' ? 'wego' : 'realtime';
+  state.wegoSubPhase = snap.ws || 'plan';
+  state.planTimer = snap.pt ?? WEGO_PLAN_SECONDS;
   state.roundNumber = snap.rn || 1;
   state.phase = snap.ph;
   state.countdown = snap.cd;
@@ -1279,16 +1684,15 @@ export function applySnapshot(state, snap, localPlayerId = 2) {
   state.flareRadius = snap.fr || 0;
   state.draftLoserId = snap.dl || 0;
   state.draftTimer = snap.dt || 0;
+  state.rematchVotes = Array.isArray(snap.rv) ? snap.rv : [];
   if (Array.isArray(snap.dc)) {
     state.draftChoices = snap.dc.map((id) => UPGRADE_CARDS.find((c) => c.id === id)).filter(Boolean);
   }
 
-  // Smooth simTime sync (blend tiny jitter, snap large jumps).
   const dtErr = snap.st - state.simTime;
   if (Math.abs(dtErr) > 0.25) state.simTime = snap.st;
   else state.simTime += dtErr * 0.45;
 
-  // Apply any newly carved craters so guest terrain matches host identically.
   if (Array.isArray(snap.cr) && snap.cr.length > 0) {
     for (const c of snap.cr) {
       const pl = state.planets[c.pid];
@@ -1297,7 +1701,6 @@ export function applySnapshot(state, snap, localPlayerId = 2) {
     }
   }
 
-  // Sync turrets (keep local player's aim/power responsive when actively adjusting).
   if (Array.isArray(snap.tu)) {
     for (let i = 0; i < 2; i++) {
       const src = snap.tu[i];
@@ -1316,6 +1719,7 @@ export function applySnapshot(state, snap, localPlayerId = 2) {
       dst.energy = src.en;
       dst.maxEnergy = src.men || MAX_ENERGY;
       dst.fuel = src.fu;
+      dst.lockedIn = !!src.lk;
       dst.shieldTimer = src.sh;
       dst.shieldCd = src.shCd;
       dst.flash = Math.max(dst.flash, src.fl || 0);
@@ -1323,46 +1727,37 @@ export function applySnapshot(state, snap, localPlayerId = 2) {
       dst.connected = src.conn;
       dst.isBot = src.bot;
       dst.cards = Array.isArray(src.cards) ? src.cards : [];
+      if (src.stats) dst.stats = src.stats;
     }
   }
 
-  // Sync projectiles while preserving trail ribbons for matching projectile IDs!
   const prevById = new Map(state.projectiles.map((p) => [p.id, p]));
   state.projectiles = (snap.pr || []).map((src) => {
     const old = prevById.get(src.id);
     const trail = old ? old.trail : [{ x: src.x, y: src.y }];
     return {
-      id: src.id,
-      owner: src.o,
-      weapon: src.w,
-      x: src.x,
-      y: src.y,
-      vx: src.vx,
-      vy: src.vy,
-      boosted: !!src.b,
-      life: src.l,
-      age: src.ag,
-      abilityUsed: !!src.ab,
-      splitDone: !!src.sp,
-      isChild: !!src.ch,
-      bouncesLeft: src.bl || 0,
-      bounced: !!src.bc,
-      inGraze: false,
-      enteredGraze: false,
-      trail,
+      id: src.id, owner: src.o, weapon: src.w, x: src.x, y: src.y, vx: src.vx, vy: src.vy,
+      boosted: !!src.b, orbitTier: src.ot || 0, life: src.l, age: src.ag,
+      abilityUsed: !!src.ab, splitDone: !!src.sp, isChild: !!src.ch,
+      bouncesLeft: src.bl || 0, bounced: !!src.bc, inGraze: false, enteredGraze: false, trail,
     };
   });
 
   state.wells = (snap.wl || []).map((w) => ({
-    id: w.id,
-    owner: w.o,
-    x: w.x,
-    y: w.y,
-    gm: w.gm,
-    r: w.r,
-    life: w.l,
-    maxLife: w.ml,
+    id: w.id, owner: w.o, x: w.x, y: w.y, gm: w.gm, r: w.r, life: w.l, maxLife: w.ml,
   }));
+
+  state.satellites = (snap.sa || []).map((s) => ({
+    id: s.id, owner: s.o, orbitR: s.or, angle: s.a, omega: s.om,
+    x: state.sun.x + Math.cos(s.a) * s.or, y: state.sun.y + Math.sin(s.a) * s.or,
+    life: s.l, maxLife: s.ml, shotsLeft: s.sl,
+  }));
+
+  const prevComets = new Map(state.comets.map((c) => [c.id, c]));
+  state.comets = (snap.cm || []).map((c) => {
+    const old = prevComets.get(c.id);
+    return { ...c, trail: old ? old.trail : [{ x: c.x, y: c.y }] };
+  });
 
   state.pods = (snap.pd || []).map((pod) => ({ ...pod, x: 0, y: 0 }));
   updateBodies(state);
@@ -1371,25 +1766,29 @@ export function applySnapshot(state, snap, localPlayerId = 2) {
 /** Smooth 60/120fps extrapolation on the Guest between 25Hz host snapshots. */
 export function stepGuestVisuals(state, dt) {
   if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 34);
+  if (state.cameraFocusTimer > 0) {
+    state.cameraFocusTimer = Math.max(0, state.cameraFocusTimer - dt);
+    if (state.cameraFocusTimer <= 0) state.cameraTargetZoom = 1.0;
+  }
+  state.cameraZoom += (state.cameraTargetZoom - state.cameraZoom) * Math.min(1, dt * 6);
+
   for (const p of state.particles) {
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.vx *= 0.97;
-    p.vy *= 0.97;
-    p.life -= dt;
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.97; p.vy *= 0.97; p.life -= dt;
   }
   state.particles = state.particles.filter((p) => p.life > 0);
   for (const r of state.rings) r.life -= dt;
   state.rings = state.rings.filter((r) => r.life > 0);
-  for (const pop of state.popups) {
-    pop.y += pop.vy * dt;
-    pop.life -= dt;
-  }
+  for (const b of state.beams) b.life -= dt;
+  state.beams = state.beams.filter((b) => b.life > 0);
+  for (const e of state.emotes) e.life -= dt;
+  state.emotes = state.emotes.filter((e) => e.life > 0);
+  for (const pop of state.popups) { pop.y += pop.vy * dt; pop.life -= dt; }
   state.popups = state.popups.filter((pop) => pop.life > 0);
   for (const f of state.fx) f.life -= dt;
   state.fx = state.fx.filter((f) => f.life > 0);
 
-  state.simTime += dt;
+  const wegoSlow = (state.phase === 'playing' && state.turnMode === 'wego' && state.wegoSubPhase === 'plan') ? 0.18 : 1.0;
+  state.simTime += dt * wegoSlow;
   updateBodies(state);
 
   for (const t of state.turrets) {
@@ -1397,13 +1796,24 @@ export function stepGuestVisuals(state, dt) {
     if (t.recoil > 0) t.recoil = Math.max(0, t.recoil - dt * 3.8);
     if (t.shieldTimer > 0) t.shieldTimer = Math.max(0, t.shieldTimer - dt);
   }
+  for (const sat of state.satellites) {
+    sat.angle += sat.omega * dt * wegoSlow;
+    sat.x = state.sun.x + Math.cos(sat.angle) * sat.orbitR;
+    sat.y = state.sun.y + Math.sin(sat.angle) * sat.orbitR;
+  }
+  for (const cm of state.comets) {
+    cm.x += cm.vx * dt * wegoSlow;
+    cm.y += cm.vy * dt * wegoSlow;
+    cm.trail.push({ x: cm.x, y: cm.y });
+    if (cm.trail.length > 32) cm.trail.shift();
+  }
   if (state.phase === 'countdown' && state.countdown > 0) {
     state.countdown = Math.max(0, state.countdown - dt);
   }
   if (state.phase === 'playing') {
     const gravMult = currentGravMult(state);
     for (const p of state.projectiles) {
-      integrateProjectile(p, state.system, dt, state.simTime, state.wells, gravMult, state.turrets);
+      integrateProjectile(p, state.system, dt * wegoSlow, state.simTime, state.wells, gravMult, state.turrets);
     }
   }
 }
@@ -1418,8 +1828,36 @@ export function applyGuestEvent(state, ev, audio) {
       break;
     case 'graze':
       spawnRing(state, ev.x, ev.y, 48, '#ffd166', 0.42, 3);
-      spawnPopup(state, ev.x, ev.y - 24, `${state.system.grazeMult || 2}x SOLAR BOOST!`, '#ffd166', 1.0);
+      spawnPopup(state, ev.x, ev.y - 24, `${state.system.grazeMult || 2}× SOLAR BOOST!`, '#ffd166', 1.05);
       audio?.graze();
+      break;
+    case 'orbit-boost':
+      spawnRing(state, ev.x, ev.y, ev.tier >= 2 ? 68 : 42, '#7ce8ff', 0.45, 3);
+      spawnPopup(state, ev.x, ev.y - 24, ev.tier >= 2 ? '360° KEPLER ORBIT! 2.1×' : '180° SLINGSHOT! +25%', '#7ce8ff', 1.15);
+      audio?.orbitBoost(ev.tier);
+      break;
+    case 'sat-deploy':
+      spawnRing(state, ev.x, ev.y, 54, '#34d399', 0.45, 3);
+      spawnPopup(state, ev.x, ev.y - 22, 'ORBITER LOCKED!', '#34d399', 1.0);
+      audio?.satDeploy();
+      break;
+    case 'sat-laser':
+      spawnBeam(state, ev.x1, ev.y1, ev.x2, ev.y2, '#34d399', 0.25);
+      audio?.satLaser();
+      break;
+    case 'comet-shatter':
+      spawnExplosion(state, ev.x, ev.y, '#a5f3fc', 30, 250, 4, 86);
+      spawnPopup(state, ev.x, ev.y - 24, 'COMET SHATTER! +30 HP & ⚡', '#a5f3fc', 1.35);
+      state.shake = Math.min(20, state.shake + 7);
+      audio?.cometShatter();
+      break;
+    case 'emote':
+      state.emotes = state.emotes.filter((e) => e.playerId !== ev.playerId);
+      state.emotes.push({ playerId: ev.playerId, text: ev.text, life: 2.6, maxLife: 2.6 });
+      audio?.emote();
+      break;
+    case 'lock':
+      audio?.lockIn();
       break;
     case 'split':
       spawnExplosion(state, ev.x, ev.y, '#ff9df5', 14, 140, 3, 40);
@@ -1445,14 +1883,15 @@ export function applyGuestEvent(state, ev, audio) {
       break;
     case 'hit':
       state.shake = Math.min(22, state.shake + 10);
+      if (ev.boosted || (ev.orbitTier || 0) >= 2) triggerCameraFocus(state, ev.x, ev.y, 1.15, 0.7);
       spawnExplosion(state, ev.x, ev.y, ev.boosted ? '#ffd166' : '#ff6b6b', 24, 220, 4, 65);
       spawnPopup(
         state,
         ev.x,
         ev.y - 34,
-        ev.boosted ? `-${ev.damage} SOLAR!` : `-${ev.damage}`,
+        (ev.orbitTier || 0) >= 2 ? `-${ev.damage} 360° KEPLER!` : ev.boosted ? `-${ev.damage} SOLAR!` : `-${ev.damage}`,
         ev.boosted ? '#ffd166' : '#ff8e8e',
-        1.15,
+        1.2,
       );
       audio?.impact(ev.boosted ? 1.0 : 0.7, true);
       break;
@@ -1475,32 +1914,24 @@ export function applyGuestEvent(state, ev, audio) {
       spawnPopup(state, ev.x, ev.y - 18, ev.kind === 'repair' ? '+25 HP POD' : 'FULL CHARGE!', '#34d399', 1.1);
       audio?.pickup();
       break;
-    case 'flare-warn':
-      audio?.flareWarn();
-      break;
+    case 'flare-warn': audio?.flareWarn(); break;
     case 'flare-boom':
       state.shake = Math.min(18, state.shake + 6);
       audio?.flareBoom();
       break;
-    case 'round-win':
-      audio?.roundWin(false);
-      break;
-    case 'match-win':
-      audio?.roundWin(true);
-      break;
+    case 'round-win': audio?.roundWin(false); break;
+    case 'match-win': audio?.roundWin(true); break;
   }
 }
 
-/**
- * Reset match scores and projectiles. Returns 'countdown' if both players are
- * still ready, or 'lobby' if a player dropped during the win banner.
- */
+/** Reset match scores, stats, cards, and projectiles. */
 export function resetMatch(state, bothReady) {
   for (const t of state.turrets) {
     t.score = 0;
     t.cooldown = 0;
     t.flash = 0;
     t.cards = [];
+    t.stats = createPlayerStats();
     t.maxHp = MAX_HP;
     t.hp = MAX_HP;
     t.maxEnergy = MAX_ENERGY;
@@ -1508,14 +1939,18 @@ export function resetMatch(state, bothReady) {
     t.fuel = WALK_FUEL_MAX;
     t.shieldTimer = 0;
     t.shieldCd = 0;
+    t.lockedIn = false;
     t.lastShotPoints = [];
   }
+  state.rematchVotes = [];
   state.roundNumber = 0;
   if (state.ruleset === 'duel') {
     prepareNextRound(state);
   } else {
     state.projectiles = [];
     state.wells = [];
+    state.satellites = [];
+    state.comets = [];
     state.pods = [];
   }
   if (!bothReady) {
@@ -1526,10 +1961,6 @@ export function resetMatch(state, bothReady) {
   return 'countdown';
 }
 
-/**
- * Transition out of lobby/paused when both players have a live input transport.
- * Returns 'started' | 'resumed' | 'noop'.
- */
 export function maybeStartMatch(state, bothReady) {
   if (state.phase !== 'lobby' && state.phase !== 'paused') return 'noop';
   if (!bothReady) return 'noop';
@@ -1541,10 +1972,6 @@ export function maybeStartMatch(state, bothReady) {
   return 'started';
 }
 
-/**
- * Handle a player disconnect. Pauses live play and clears in-flight shots so
- * frozen projectiles cannot be swept into a turret on resume.
- */
 export function handlePlayerDropped(state) {
   if (state.phase === 'playing' || state.phase === 'countdown') {
     state.phase = 'paused';

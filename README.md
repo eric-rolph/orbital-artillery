@@ -4,7 +4,7 @@
 [![WebRTC P2P](https://img.shields.io/badge/WebRTC-Peer--to--Peer-38bdf8)](public/screen.js)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20Durable%20Objects-f97316)](worker.js)
 
-A **multiplayer & solo 2D orbital physics artillery duel** — play **Online 1v1** with an invite link, auto-pair via **Quick Match**, warm up **Solo vs AI**, share a keyboard, or host a **Couch Party** with phones as smart haptic radar gamepads.
+A **multiplayer & solo 2D orbital physics artillery duel** — play **Online 1v1** via invite link, auto-pair in **Quick Match**, battle 3 tiers of **AI Bots**, play **Simultaneous WeGo Turns**, share a keyboard, or host a **Couch Party** with phones as smart haptic radar gamepads.
 
 ```mermaid
 flowchart LR
@@ -15,20 +15,25 @@ flowchart LR
 
 ## Gameplay & Mechanics
 
-- **Living Clockwork Solar Systems (4 Arenas):**
+- **4 Living Clockwork Solar Systems:**
   - **Kepler's Duel** — Fast elliptical clockwork (`30s / 48s` orbits) around a boiling star.
-  - **Binary Twins** — Twin counter-orbiting stars with a plasma bridge creating figure-8 slingshots.
-  - **Trojan Belt** — Three crescent-lit shepherd moons weaving moving gravitational cover across orbital lanes.
-  - **Event Horizon** — Black hole core with relativistic accretion rings & **`3×` Abyssal Sun-Graze**.
-- **Sun-Graze Bounty & Solar Flares:** Thread a shot inside the dashed corona ring (`grazeR`) and out alive to supercharge it (`2×–3×` damage + white-hot bow shock). Three grazes trigger a **Coronal Solar Flare** — crawl onto the sunlit night-side shadow of your planet for cover!
-- **4 Weapons with Active Mid-Flight 2nd-Tap Abilities:**
-  - `1` **PLASMA** — Fast standard shell (`Ability` / `R`: Retro-Drop brake to pull sharply into orbit).
+  - **Binary Twins** — Twin counter-orbiting suns joined by a helical Roche-lobe plasma stream.
+  - **Trojan Belt** — Three shepherd moons weaving moving gravitational cover across orbital lanes.
+  - **Event Horizon** — Gargantua-style black hole with lensed photon rings & **`3×` Abyssal Graze**.
+- **Sun-Graze, 360° Kepler Orbits & Solar Umbra Cover:**
+  - Thread a shot inside the corona (`grazeR`) and out alive for **`2×–3×` Solar Boost**.
+  - Curve shots **180° (`SLINGSHOT +25%`)** or a full **360° (`KEPLER ORBIT 2.1×` + Energy refund)** around the star!
+  - Three grazes trigger a **Coronal Solar Flare** — crawl into the dark physical **umbra shadow cone** cast behind your planet to survive untouched!
+  - Periodic icy **Halley Comets** streak across the outer system; shatter one mid-flight for `+30 HP` & full Energy!
+- **5 Weapons with Active Mid-Flight 2nd-Tap Abilities:**
+  - `1` **PLASMA** — Fast arc (`Ability`/`R`: Retro-Drop orbital brake).
   - `2` **CLUSTER** — Tap `FIRE` mid-flight to split into 3 diverging comets.
-  - `3` **SEISMIC** — Heavy shell that physically **carves craters** into the planet terrain LUT (`Float32Array`), or tap `FIRE` mid-flight for an Airburst shockwave.
-  - `4` **ANOMALY** — Tap `FIRE` mid-flight to anchor a temporary **Singularity Gravity Well** that bends all incoming and outgoing arcs.
-- **Planet Crawling & Pulse Parry Shield:** Walk along hills and craters (`A/D` or `< >`) using regenerating fuel, and time your **Pulse Shield** (`E` / `Right-Click`) to deflect incoming fire.
-- **Between-Round Upgrade Draft:** After each round in Duel mode, the round loser drafts **1 of 3 Solar Tech cards** (*Ricochet Core*, *Solar Siphon*, *Twin Salvo*, *Seismic Payload*, *Mirror Parry*, *Overclock Core*, *Magnetic Warhead*, *Thruster Treads*, *Rail Barrel*).
-- **Sunlit Canvas 2D Engine + Procedural Web Audio:** Pre-baked cosmic nebula, dynamic heliocentric day/night terminators aligned to the sun vector, additive plasma bloom ribbons (zero per-frame `shadowBlur`), screen shake, hitstop, slow-mo kill-cam cues, and zero-dependency Web Audio SFX.
+  - `3` **SEISMIC** — Carves permanent **glowing magma craters** into `planet.lut`, or tap `FIRE` mid-flight for an Airburst shockwave.
+  - `4` **ANOMALY** — Tap `FIRE` mid-flight to anchor a temporary **Singularity Gravity Well**.
+  - `5` **ORBITER** — Tap `FIRE` mid-flight to circularize an **armed solar defense satellite** that orbits the sun and fires laser bolts on line-of-sight!
+- **Real-Time Chaos OR Simultaneous WeGo Turns:** Play frantic real-time duels or switch to **WeGo Turns** (7s secret planning window -> simultaneous cinematic orbital launch with active mid-flight splits & shield parries).
+- **12 ROUNDS-Style Solar Tech Upgrade Cards:** Between rounds, the loser drafts 1 of 3 cards (*Ricochet Core*, *Solar Siphon*, *Twin Salvo*, *Seismic Payload*, *Mirror Parry*, *Overclock Core*, *Magnetic Warhead*, *Thruster Treads*, *Rail Barrel*, *Kepler Master*, *Satellite Uplink*, *Nova Shells*).
+- **Procedural Sunlit Graphics & Adaptive Web Audio:** Full-bleed edge-to-edge cosmos, pixel-synthesized fBm planet biomes with glowing night-side magma fissures, physical planetary umbra shadow cones, dual counter-rotating turbulent solar granulation, tapered additive plasma ribbons, cinematic impact camera zoom, procedural SFX + adaptive interstellar synth soundtrack, online comms emotes, match telemetry medals, and mutual online rematch voting.
 
 ## Ways to Play
 
@@ -36,27 +41,11 @@ flowchart LR
 | --- | --- | --- |
 | **Online 1v1 (Invite Link)** | `/play.html?mode=host` | Host warms up vs AI Bot while sharing a link (`/play.html?code=XXXX`). Extra friends join as live Spectators. |
 | **Quick Match** | `/play.html?mode=quickmatch` | `/api/quickmatch` pairs the next two online players into a room while warming up vs AI. |
-| **Solo vs AI Bot** | `/play.html?mode=solo` | Instant 1-player duel against 3 AI difficulty tiers (`Cadet`, `Kepler`, `Nemesis`). |
+| **Solo vs AI Bot** | `/play.html?mode=solo` | Instant 1-player duel against 3 AI difficulty tiers (`Cadet`, `Kepler`, `Nemesis`). Add `&turn=wego` for WeGo mode. |
 | **Couch Party (TV + Phones)** | `/screen.html` + `/controller.html` | Big-screen TV lobby with QR code + smart haptic phone controllers featuring embedded private solar radar, or 1 Phone + 1 Keyboard. |
 | **2P Shared Keyboard** | `/play.html?mode=local2p` | Two players on one keyboard (`WASD + Space` vs `Arrows + Enter`). |
 
-## Files
-
-| File | Role |
-| --- | --- |
-| `worker.js` | Cloudflare Worker + `RoomDurableObject`: signaling, `couch`/`online` room modes, spectator slots, bidirectional WebSocket relay fallback, `/api/ice` STUN/TURN endpoint, and `/api/quickmatch` FIFO queue. |
-| `public/screen/physics.js` | Pure deterministic solar system simulation, 4 arena maps, mutators, 4 weapons, crater LUT deformation, gravity wells, and time-true trajectory preview. |
-| `public/screen/state.js` | Pure match rules (`duel` & `classic`), HP/energy/crawl/shield combat, mid-flight abilities, upgrade draft, Bot AI, and Host↔Guest snapshot/event sync. |
-| `public/screen/renderer.js` | Pre-baked Canvas 2D renderer with dynamic heliocentric planet lighting, additive glow sprites, tapered plasma ribbons, and particle system. |
-| `public/shared/audio.js` | Zero-dependency procedural Web Audio synthesizer. |
-| `public/shared/guest-net.js` | Online Guest / Spectator WebRTC answerer + automatic DO WebSocket relay fallback client. |
-| `public/screen/network.js` | Multi-peer WebRTC offerer mesh + bidirectional relay for Couch Screen & Online Host. |
-| `public/play.html` / `play.js` | Unified arena for Online 1v1, Quick Match, Solo vs AI, and Local 2P. |
-| `public/screen.html` / `screen.js` / `screen/ui.js` | Couch Party TV screen + lobby + HUD. |
-| `public/controller.html` / `controller.js` | Smart haptic phone gamepad with embedded private radar, fine-aim nudges, crawl, weapons, shield, and phone draft picker. |
-| `public/index.html` | Mode launcher over a live ambient solar system duel. |
-
-## Develop
+## Develop & Test
 
 ```bash
 npm install
@@ -71,4 +60,4 @@ For direct WebRTC traversal across strict symmetric/cellular NATs (in addition t
 
 ## Deploy
 
-Pushing to `main` triggers `.github/workflows/deploy.yml`, which syntax-checks all JS modules, runs `npm test`, and deploys via `wrangler deploy`. Manual deploy: `npm run deploy`.
+Pushing to `main` triggers `.github/workflows/deploy.yml`, which syntax-checks JS modules, runs `npm test`, and deploys via `wrangler deploy`. Manual deploy: `npm run deploy`.

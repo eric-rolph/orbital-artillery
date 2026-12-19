@@ -19,12 +19,14 @@ import {
   WORLD_W,
   carveCrater,
   classifyProjectile,
+  computeOrbitalPhase,
   computeTrajectoryPreview,
   createProjectile,
   createSolarSystem,
   gravityAt,
   hitsPlanet,
   integrateProjectile,
+  isInSolarShadow,
   lutRadius,
   makeTerrain,
   mulberry32,
@@ -460,5 +462,53 @@ describe('Arena maps, crater carving, weapons & singularity wells', () => {
     const gBase = gravityAt(sys, 1100, 300, 0, []);
     const gWell = gravityAt(sys, 1100, 300, 0, [{ x: 1100, y: 200, gm: 2900000 }]);
     assert.ok(gWell.ay < gBase.ay, 'expected upward pull toward well at y=200');
+  });
+
+  it('tracks orbital sweep tiers (180° slingshot & 360° Kepler orbit) and umbra solar shadows', () => {
+    const sys = createSolarSystem(19);
+    const { sun, planets } = sys;
+    // Planet 0 starts at (sun.x + Rx, sun.y)
+    const p0 = planets[0];
+    p0.x = sun.x + p0.Rx;
+    p0.y = sun.y;
+
+    // Point on far night-side behind planet -> inside solar shadow cone!
+    assert.equal(isInSolarShadow(p0.x + p0.baseR + 10, p0.y, p0, sun), true);
+    // Point on sunlit face toward the sun -> NOT in shadow!
+    assert.equal(isInSolarShadow(p0.x - p0.baseR, p0.y, p0, sun), false);
+
+    // At t=0 planets are opposite (phi=0 and phi=PI) -> OPPOSITION
+    assert.equal(computeOrbitalPhase(sys, 0).phase, 'OPPOSITION');
+
+    // Simulate a circular orbiting projectile around the sun and verify orbitTier reaches 2!
+    const orbitR = 140;
+    const vCirc = Math.sqrt(sun.gm / orbitR);
+    const proj = {
+      x: sun.x + orbitR,
+      y: sun.y,
+      vx: 0,
+      vy: vCirc,
+      owner: 1,
+      weapon: 0,
+      age: 0,
+      life: 20,
+      inGraze: false,
+      enteredGraze: false,
+      boosted: false,
+      orbitAnglePrev: 0,
+      orbitSweep: 0,
+      orbitTier: 0,
+      trail: [],
+    };
+    const soloSun = { ...sys, planets: [], moons: [] };
+    let sawTier1 = false;
+    let sawTier2 = false;
+    for (let i = 1; i <= 1600; i++) {
+      integrateProjectile(proj, soloSun, DT, i * DT);
+      if (proj.orbitTier === 1) sawTier1 = true;
+      if (proj.orbitTier === 2) { sawTier2 = true; break; }
+    }
+    assert.equal(sawTier1, true);
+    assert.equal(sawTier2, true);
   });
 });

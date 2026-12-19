@@ -134,6 +134,24 @@ export const WEAPONS = [
     wellR: 120,
     color: '#b98cff',
   },
+  {
+    id: 4,
+    key: 'orbiter',
+    name: 'ORBITER',
+    short: 'SAT',
+    desc: 'Tap FIRE mid-flight to circularize an armed solar satellite.',
+    cost: 2.5,
+    speedScale: 0.88,
+    damage: 28,
+    splashR: 42,
+    splashDmg: 16,
+    craterR: 10,
+    craterDepth: 3,
+    satLife: 9.5,
+    satShots: 3,
+    satBoltDmg: 20,
+    color: '#34d399',
+  },
 ];
 
 // ROUNDS-style between-round upgrade cards offered to the round loser!
@@ -144,9 +162,12 @@ export const UPGRADE_CARDS = [
   { id: 'crater', name: 'SEISMIC PAYLOAD', desc: '+35% splash radius & 1.7x crater carving.', badge: 'BLAST' },
   { id: 'parry', name: 'MIRROR PARRY', desc: 'Shield reflects enemy shells back at 1.4x speed!', badge: 'REFLECT' },
   { id: 'capacitor', name: 'OVERCLOCK CORE', desc: '+1 Max Energy & +45% faster capacitor recharge.', badge: 'ENERGY' },
-  { id: 'seeker', name: 'MAGNETIC WARHEAD', desc: 'Shells gently home in within 130px of enemy turret.', badge: 'SEEK' },
+  { id: 'seeker', name: 'MAGNETIC WARHEAD', desc: 'Shells gently home in within 135px of enemy turret.', badge: 'SEEK' },
   { id: 'boots', name: 'THRUSTER TREADS', desc: '1.8x crawl speed, fast fuel & +25 Max HP.', badge: 'MOBILITY' },
   { id: 'velocity', name: 'RAIL BARREL', desc: '+22% muzzle speed & +45% targeting radar length.', badge: 'RAIL' },
+  { id: 'kepler', name: 'KEPLER MASTER', desc: 'Half-orbit & Full-orbit slingshots deal +50% extra dmg & refund 1⚡.', badge: 'ORBIT' },
+  { id: 'satlink', name: 'SATELLITE UPLINK', desc: 'Orbiter satellites fire +2 extra bolts & charge faster.', badge: 'DRONE' },
+  { id: 'novacore', name: 'NOVA SHELLS', desc: 'Direct hits trigger an EMP blast that drains 1.2 enemy ⚡.', badge: 'NOVA' },
 ];
 
 // Arena presets — all satisfy orbit clearance invariants!
@@ -325,7 +346,57 @@ export function carveCrater(pl, localAngle, radius = 24, depth = 12) {
     }
   }
   recomputeMaxR(pl);
+  if (Array.isArray(pl.impactCraters)) {
+    const surfR = lutRadius(pl, localAngle);
+    pl.impactCraters.push({ ang: localAngle, r: surfR, span: angSpan, depth });
+    if (pl.impactCraters.length > 24) pl.impactCraters.shift();
+  }
   pl.dirtyTexture = true;
+}
+
+/**
+ * Compute current planetary alignment phase relative to the central sun.
+ * Returns { phase: 'CONJUNCTION'|'OPPOSITION'|'SLINGSHOT', alignment: -1..1 }.
+ */
+export function computeOrbitalPhase(system, simTime) {
+  const { sun, planets } = system;
+  if (!planets || planets.length < 2) {
+    return { phase: 'SLINGSHOT', alignment: 0 };
+  }
+  const c0 = planetPosAt(planets[0], simTime, sun);
+  const c1 = planetPosAt(planets[1], simTime, sun);
+  const v0x = c0.x - sun.x;
+  const v0y = c0.y - sun.y;
+  const v1x = c1.x - sun.x;
+  const v1y = c1.y - sun.y;
+  const m0 = Math.hypot(v0x, v0y) || 1;
+  const m1 = Math.hypot(v1x, v1y) || 1;
+  const dot = (v0x * v1x + v0y * v1y) / (m0 * m1);
+  if (dot > 0.62) return { phase: 'CONJUNCTION', alignment: dot };
+  if (dot < -0.62) return { phase: 'OPPOSITION', alignment: dot };
+  return { phase: 'SLINGSHOT', alignment: dot };
+}
+
+/**
+ * True when world point (x, y) lies inside a planet's night-side solar shadow
+ * (eclipsed from the central star). Used by both the umbra renderer and Solar
+ * Flare shelter checks so visuals and physics match 1:1.
+ */
+export function isInSolarShadow(x, y, planet, sun) {
+  const px = planet.x - sun.x;
+  const py = planet.y - sun.y;
+  const pDist = Math.hypot(px, py) || 1;
+  const ux = px / pDist;
+  const uy = py / pDist;
+
+  // Vector from planet center to test point
+  const rx = x - planet.x;
+  const ry = y - planet.y;
+  const along = rx * ux + ry * uy; // > 0 means behind the planet away from sun
+  if (along < -planet.baseR * 0.08) return false;
+  const perp = Math.abs(rx * -uy + ry * ux);
+  const coneRadius = planet.baseR * (1.02 + Math.max(0, along) * 0.0005);
+  return perp <= coneRadius;
 }
 
 /** Create the central sun body (gm is populated by createSolarSystem). */
@@ -651,6 +722,9 @@ export function createProjectile(turret, system, simTime, weaponId = 0, options 
     bouncesLeft: baseBounces + cardBounces,
     hasSeeker: hasCard(turret, 'seeker'),
     hasCraterCard: hasCard(turret, 'crater'),
+    orbitAnglePrev: Math.atan2(sy - sun.y, sx - sun.x),
+    orbitSweep: 0,
+    orbitTier: 0, // 0 = direct, 1 = >=180deg slingshot, 2 = >=360deg full Kepler orbit!
     // Initialized from actual spawn position and entry-gated so a shot must
     // cross INTO the graze ring during flight before its exit earns bonus.
     inGraze: (sx - sun.x) ** 2 + (sy - sun.y) ** 2 < grazeR * grazeR,
@@ -688,6 +762,9 @@ export function splitClusterProjectile(p, nextIdFn) {
       bouncesLeft: p.bouncesLeft || 0,
       hasSeeker: p.hasSeeker,
       hasCraterCard: p.hasCraterCard,
+      orbitAnglePrev: p.orbitAnglePrev,
+      orbitSweep: p.orbitSweep || 0,
+      orbitTier: p.orbitTier || 0,
       inGraze: p.inGraze,
       enteredGraze: p.enteredGraze,
       boosted: p.boosted,
@@ -745,6 +822,23 @@ export function integrateProjectile(p, system, dt, t, wells = null, gravMult = 1
   const justBoosted = p.inGraze && !insideGraze && p.enteredGraze && !p.boosted;
   if (justBoosted) p.boosted = true;
   p.inGraze = insideGraze;
+
+  // Cumulative heliocentric orbital sweep (tracks 180° slingshots & 360° full orbits!)
+  const curAng = Math.atan2(dys, dxs);
+  if (Number.isFinite(p.orbitAnglePrev)) {
+    const delta = Math.atan2(Math.sin(curAng - p.orbitAnglePrev), Math.cos(curAng - p.orbitAnglePrev));
+    p.orbitSweep = (p.orbitSweep || 0) + delta;
+  }
+  p.orbitAnglePrev = curAng;
+  const absSweep = Math.abs(p.orbitSweep || 0);
+  p.justOrbitTier = 0;
+  if ((p.orbitTier || 0) < 2 && absSweep >= Math.PI * 1.92) {
+    p.orbitTier = 2;
+    p.justOrbitTier = 2;
+  } else if ((p.orbitTier || 0) < 1 && absSweep >= Math.PI * 0.95) {
+    p.orbitTier = 1;
+    p.justOrbitTier = 1;
+  }
 
   p.trail.push({ x: p.x, y: p.y });
   if (p.trail.length > TRAIL_MAX) p.trail.shift();
@@ -854,6 +948,9 @@ export function computeTrajectoryPreview(
   let bouncesLeft = (system.mutatorId === 'ricochet' ? 1 : 0) + (hasCard(turret, 'ricochet') ? 1 : 0);
   let closestEnemyDist = Infinity;
   let closestEnemyTime = 0;
+  let prevAng = Math.atan2(y - sun.y, x - sun.x);
+  let orbitSweep = 0;
+  let orbitTier = 0;
   const points = [];
 
   for (let i = 0; i < steps; i++) {
@@ -905,6 +1002,13 @@ export function computeTrajectoryPreview(
     if (inGraze && !ig && enteredGraze) boosted = true;
     inGraze = ig;
 
+    const curAng = Math.atan2(dys, dxs);
+    orbitSweep += Math.atan2(Math.sin(curAng - prevAng), Math.cos(curAng - prevAng));
+    prevAng = curAng;
+    const absSweep = Math.abs(orbitSweep);
+    if (absSweep >= Math.PI * 1.92) orbitTier = 2;
+    else if (absSweep >= Math.PI * 0.95) orbitTier = Math.max(orbitTier, 1);
+
     // Ends on enemy turret at its future position.
     if (enemy) {
       const ep = turretPosAt(enemy, tf, sun);
@@ -950,7 +1054,7 @@ export function computeTrajectoryPreview(
     }
 
     if (i % stride === 0) {
-      points.push({ step: i, x, y, boosted });
+      points.push({ step: i, x, y, boosted, orbitTier });
     }
   }
 
@@ -960,6 +1064,7 @@ export function computeTrajectoryPreview(
     stepsSimulated,
     finalPos: { x, y },
     boosted,
+    orbitTier,
     closestEnemyDist,
     closestEnemyTime,
   };

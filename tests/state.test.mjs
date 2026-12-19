@@ -9,6 +9,7 @@ import {
   applyControllerInput,
   applySnapshot,
   applyUpgradeChoice,
+  computeMedals,
   createGameState,
   fireTurret,
   handlePlayerDropped,
@@ -781,5 +782,47 @@ describe('Duel mode combat: HP, mid-flight abilities, shields, draft cards, Bot 
     dc.emit('open', {});
     assert.equal(net.isPlayerRelay(1), false);
     assert.equal(net.isPlayerReady(1), true);
+  });
+
+  it('supports Weapon 5 Orbiter satellites, WeGo simultaneous turns, emotes, medals & mutual rematch', () => {
+    // 1) Weapon 5 Orbiter deployment & snapshot serialization
+    const state = createGameState({ seed: 303, ruleset: 'duel' });
+    state.phase = 'playing';
+    assert.equal(applyControllerInput(state, 1, { t: 'weapon', w: 4 }), true);
+    assert.equal(applyControllerInput(state, 1, { t: 'fire' }), true);
+    for (let i = 0; i < Math.ceil(0.25 / DT); i++) stepWorld(state, DT);
+    assert.equal(applyControllerInput(state, 1, { t: 'fire' }), true);
+    assert.equal(state.satellites.length, 1);
+
+    const snap = serializeSnapshot(state, 0);
+    const guest = createGameState({ seed: 1, ruleset: 'duel' });
+    applySnapshot(guest, snap, 2);
+    assert.equal(guest.satellites.length, 1);
+
+    // 2) WeGo simultaneous turns: both lock in -> both fire simultaneously!
+    const wego = createGameState({ seed: 404, ruleset: 'duel', turnMode: 'wego' });
+    wego.phase = 'playing';
+    wego.wegoSubPhase = 'plan';
+    assert.equal(applyControllerInput(wego, 1, { t: 'fire' }), true);
+    assert.equal(wego.turrets[0].lockedIn, true);
+    assert.equal(wego.wegoSubPhase, 'plan');
+    assert.equal(applyControllerInput(wego, 2, { t: 'fire' }), true);
+    assert.equal(wego.wegoSubPhase, 'execute');
+    assert.equal(wego.projectiles.length, 2);
+
+    // 3) Emotes, medals & mutual rematch voting in online PvP
+    assert.equal(applyControllerInput(wego, 1, { t: 'emote', m: 'NICE SHOT!' }), true);
+    assert.equal(wego.emotes.length, 1);
+
+    const medals = computeMedals({ shots: 5, hits: 4, grazes: 3, orbits: 2, parries: 1, craters: 5, comets: 1, maxShotDmg: 95 });
+    assert.ok(medals.length >= 3);
+
+    wego.phase = 'gameover';
+    wego.turrets[0].connected = true;
+    wego.turrets[1].connected = true;
+    assert.equal(applyControllerInput(wego, 1, { t: 'rematch' }), true);
+    assert.equal(wego.phase, 'gameover'); // waiting for P2 vote
+    assert.equal(applyControllerInput(wego, 2, { t: 'rematch' }), true);
+    assert.equal(wego.phase, 'countdown'); // both voted -> rematch starts!
   });
 });

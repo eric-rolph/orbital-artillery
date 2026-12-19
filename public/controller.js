@@ -42,9 +42,12 @@ const CARD_LABELS = {
   crater: ['SEISMIC PAYLOAD', '+35% splash radius & 1.7x crater carving.'],
   parry: ['MIRROR PARRY', 'Shield reflects enemy shells back at 1.4x speed!'],
   capacitor: ['OVERCLOCK CORE', '+1 Max Energy & +45% faster recharge.'],
-  seeker: ['MAGNETIC WARHEAD', 'Shells home within 130px of enemy turret.'],
+  seeker: ['MAGNETIC WARHEAD', 'Shells home within 135px of enemy turret.'],
   boots: ['THRUSTER TREADS', '1.8x crawl speed, fast fuel & +25 Max HP.'],
   velocity: ['RAIL BARREL', '+22% muzzle speed & +45% targeting radar.'],
+  kepler: ['KEPLER MASTER', '180°/360° orbit slingshots deal +50% dmg & +1⚡.'],
+  satlink: ['SATELLITE UPLINK', 'Orbiter satellites fire +2 extra laser bolts.'],
+  novacore: ['NOVA SHELLS', 'Direct hits trigger an EMP draining 1.2 enemy ⚡.'],
 };
 
 // ==========================  DOM  ==========================
@@ -304,14 +307,18 @@ function handleScreenState(snap) {
     shieldBtn.textContent = me.shCd > 0 ? `${Math.ceil(me.shCd)}s` : 'SHIELD';
   }
 
-  // Dynamic FIRE button hint when special shell is mid-flight
-  const armed = (snap.pr || []).find(
-    (p) => p.o === playerId && !p.ab && !p.ch && p.ag >= 0.14 && p.w > 0,
-  );
-  if (armed) {
-    fireBtn.textContent = armed.w === 1 ? 'SPLIT!' : armed.w === 2 ? 'BURST!' : 'ANCHOR!';
+  // Dynamic FIRE button hint for WeGo Lock-In or armed mid-flight special shell!
+  if (snap.tm === 'wego' && snap.ws === 'plan' && snap.ph === 'playing') {
+    fireBtn.textContent = me.lk ? 'LOCKED ✔' : 'LOCK IN';
   } else {
-    fireBtn.textContent = 'FIRE';
+    const armed = (snap.pr || []).find(
+      (p) => p.o === playerId && !p.ab && !p.ch && p.ag >= 0.14 && p.w > 0,
+    );
+    if (armed) {
+      fireBtn.textContent = armed.w === 1 ? 'SPLIT!' : armed.w === 2 ? 'BURST!' : armed.w === 3 ? 'ANCHOR!' : 'DEPLOY!';
+    } else {
+      fireBtn.textContent = 'FIRE';
+    }
   }
 
   // Phone Upgrade Draft UI when YOU lost the round!

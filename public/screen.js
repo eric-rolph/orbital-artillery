@@ -85,6 +85,12 @@ const stepHooks = {
     switch (ev.type) {
       case 'fire': audio.fire(ev.weapon, ev.power); break;
       case 'graze': audio.graze(); break;
+      case 'orbit-boost': audio.orbitBoost(ev.tier); break;
+      case 'sat-deploy': audio.satDeploy(); break;
+      case 'sat-laser': audio.satLaser(); break;
+      case 'comet-shatter': audio.cometShatter(); break;
+      case 'lock': audio.lockIn(); break;
+      case 'emote': audio.emote(); break;
       case 'split': audio.split(); break;
       case 'well': audio.wellDeploy(); break;
       case 'airburst': audio.airburst(); break;
@@ -181,7 +187,13 @@ mapSelect?.addEventListener('change', () => {
 });
 
 rulesetSelect?.addEventListener('change', () => {
-  state.ruleset = rulesetSelect.value;
+  if (rulesetSelect.value === 'wego') {
+    state.ruleset = 'duel';
+    state.turnMode = 'wego';
+  } else {
+    state.ruleset = rulesetSelect.value;
+    state.turnMode = 'realtime';
+  }
   resetMatch(state, effectiveBothReady());
 });
 
@@ -199,7 +211,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'Space') { e.preventDefault(); applyControllerInput(state, 1, { t: 'fire' }, stepHooks); }
   else if (e.code === 'KeyE' || e.code === 'KeyF') applyControllerInput(state, 1, { t: 'shield' }, stepHooks);
   else if (e.code === 'KeyR') applyControllerInput(state, 1, { t: 'ability' }, stepHooks);
-  else if (['Digit1', 'Digit2', 'Digit3', 'Digit4'].includes(e.code)) {
+  else if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5'].includes(e.code)) {
     applyControllerInput(state, 1, { t: 'weapon', w: Number(e.code.replace('Digit', '')) - 1 }, stepHooks);
   }
   const d = (held.has('KeyD') || held.has('ArrowRight') ? 1 : 0) - (held.has('KeyA') || held.has('ArrowLeft') ? 1 : 0);
