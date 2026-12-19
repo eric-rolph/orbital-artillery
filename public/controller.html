@@ -2,7 +2,6 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <!-- Lock the mobile viewport: no pinch-zoom, no double-tap-zoom, fill the notch. -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -45,65 +44,111 @@
       border-top-color: var(--p); border-radius: 50%; animation: spin 0.8s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
 
-    /* ---------- Controller surface ---------- */
+    /* ---------- Header & Telemetry ---------- */
     header {
-      display: flex; align-items: center; justify-content: space-between; padding: 12px 16px;
-      padding-top: max(12px, env(safe-area-inset-top));
+      display: flex; align-items: center; justify-content: space-between; padding: 10px 16px 4px;
+      padding-top: max(10px, env(safe-area-inset-top));
     }
-    .who { display: flex; align-items: center; gap: 10px; font-weight: 800; letter-spacing: 0.05em; }
-    .who .badge { width: 14px; height: 14px; border-radius: 50%; background: var(--p); box-shadow: 0 0 12px var(--p); }
-    .room { opacity: 0.5; font-size: 0.85rem; letter-spacing: 0.2em; }
+    .who { display: flex; align-items: center; gap: 8px; font-weight: 800; letter-spacing: 0.05em; font-size: 0.95rem; }
+    .who .badge { width: 12px; height: 12px; border-radius: 50%; background: var(--p); box-shadow: 0 0 12px var(--p); }
+    .room { opacity: 0.6; font-size: 0.78rem; letter-spacing: 0.16em; }
 
-    main { flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 8px 18px 0; min-height: 0; }
+    .telem {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 4px 16px 6px;
+    }
+    .t-bar { display: flex; align-items: center; gap: 6px; font-size: 0.7rem; opacity: 0.85; }
+    .t-track { flex: 1; height: 7px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; }
+    .t-fill { height: 100%; border-radius: 99px; transition: width 0.12s; }
+    #hp-fill { background: linear-gradient(90deg, #34d399, #7ce8ff); }
+    #en-fill { background: linear-gradient(90deg, #60a5fa, #c084fc); }
 
-    /* Aim dial (rotary joystick): drag to point the barrel. */
-    .pad-wrap { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }
+    main { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 2px 16px 0; min-height: 0; }
+
+    /* ---------- Weapons Row ---------- */
+    .weapons { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .w-pill {
+      padding: 7px 4px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.04); color: #e8eefc; font-weight: 800; font-size: 0.7rem;
+      letter-spacing: 0.05em; text-align: center;
+    }
+    .w-pill.active { border-color: var(--p); background: rgba(124,196,255,0.2); box-shadow: 0 0 10px rgba(124,196,255,0.25); }
+
+    /* ---------- Aim Dial + Embedded Private Radar + Nudge/Walk ---------- */
+    .pad-row { flex: 1; display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 0; }
+    .side-col { display: flex; flex-direction: column; gap: 10px; }
+    .mini-btn {
+      width: 48px; height: 52px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(255,255,255,0.06); color: #fff; font-weight: 800; font-size: 0.85rem;
+    }
+    .mini-btn:active { transform: scale(0.94); background: rgba(124,196,255,0.2); }
+
     #pad {
-      position: relative; width: min(70vw, 46vh); aspect-ratio: 1/1; border-radius: 50%;
+      position: relative; width: min(58vw, 34vh); aspect-ratio: 1/1; border-radius: 50%;
       background: radial-gradient(circle at 50% 45%, rgba(124,196,255,0.10), rgba(255,255,255,0.02));
-      border: 2px solid rgba(255,255,255,0.12); touch-action: none;
+      border: 2px solid rgba(255,255,255,0.15); touch-action: none;
     }
-    #pad .cross { position: absolute; inset: 0; }
+    #radar { position: absolute; inset: 8%; width: 84%; height: 84%; border-radius: 50%; pointer-events: none; opacity: 0.85; }
+    #pad .cross { position: absolute; inset: 0; pointer-events: none; }
     #pad .cross::before, #pad .cross::after { content: ""; position: absolute; background: rgba(255,255,255,0.08); }
     #pad .cross::before { left: 50%; top: 8%; bottom: 8%; width: 1px; transform: translateX(-0.5px); }
     #pad .cross::after { top: 50%; left: 8%; right: 8%; height: 1px; transform: translateY(-0.5px); }
     #knob {
-      position: absolute; width: 26%; height: 26%; border-radius: 50%; left: 50%; top: 50%;
-      transform: translate(-50%, -50%); background: var(--p); box-shadow: 0 0 24px var(--p);
-      transition: none;
+      position: absolute; width: 18%; height: 18%; border-radius: 50%; left: 50%; top: 50%;
+      transform: translate(-50%, -50%); background: rgba(124, 196, 255, 0.22);
+      border: 3px solid var(--p); box-shadow: 0 0 18px var(--p);
+      pointer-events: none;
     }
-    #barrel-hint { position: absolute; left: 50%; top: 50%; width: 44%; height: 6px; margin-top: -3px; border-radius: 3px;
-      background: linear-gradient(90deg, var(--p), transparent); transform-origin: 0 50%; opacity: 0.65; }
-    .pad-label { position: absolute; bottom: -26px; left: 0; right: 0; text-align: center; opacity: 0.45; font-size: 0.8rem; letter-spacing: 0.15em; }
+    #barrel-hint { position: absolute; left: 50%; top: 50%; width: 44%; height: 5px; margin-top: -2.5px; border-radius: 3px;
+      background: linear-gradient(90deg, var(--p), transparent); transform-origin: 0 50%; opacity: 0.7; pointer-events: none; }
 
-    /* Horizontal power slider. */
-    .power { display: flex; flex-direction: column; gap: 8px; }
-    .power .row { display: flex; justify-content: space-between; font-size: 0.85rem; letter-spacing: 0.1em; opacity: 0.7; }
+    /* ---------- Power slider ---------- */
+    .power { display: flex; flex-direction: column; gap: 5px; }
+    .power .row { display: flex; justify-content: space-between; font-size: 0.76rem; letter-spacing: 0.1em; opacity: 0.75; }
     #power-track {
-      position: relative; height: 44px; border-radius: 22px; background: rgba(255,255,255,0.06);
-      border: 2px solid rgba(255,255,255,0.12); touch-action: none; overflow: hidden;
+      position: relative; height: 36px; border-radius: 18px; background: rgba(255,255,255,0.06);
+      border: 2px solid rgba(255,255,255,0.14); touch-action: none; overflow: hidden;
     }
     #power-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 50%;
       background: linear-gradient(90deg, #2e6bff, #8a63ff); }
-    #power-thumb { position: absolute; top: 50%; left: 50%; width: 30px; height: 30px; border-radius: 50%;
+    #power-thumb { position: absolute; top: 50%; left: 50%; width: 26px; height: 26px; border-radius: 50%;
       background: #fff; transform: translate(-50%, -50%); box-shadow: 0 2px 8px rgba(0,0,0,0.5); }
 
-    /* FIRE button. */
+    /* ---------- Bottom Action Bar ---------- */
+    .actions {
+      display: grid; grid-template-columns: 1fr 2fr; gap: 10px;
+      margin: 8px 16px calc(14px + env(safe-area-inset-bottom));
+    }
+    #shield-btn {
+      height: 68px; border: 2px solid rgba(124,232,255,0.45); border-radius: 18px;
+      background: rgba(124,232,255,0.10); color: #7ce8ff; font-size: 0.95rem; font-weight: 900; letter-spacing: 0.08em;
+    }
+    #shield-btn:disabled { opacity: 0.35; }
     #fire {
-      margin: 6px 18px calc(18px + env(safe-area-inset-bottom));
-      height: 88px; border: none; border-radius: 20px; font-size: 1.8rem; font-weight: 900; letter-spacing: 0.15em;
+      height: 68px; border: none; border-radius: 18px; font-size: 1.55rem; font-weight: 900; letter-spacing: 0.12em;
       color: #fff; background: radial-gradient(circle at 50% 30%, #ff8a5c, #e0392b);
-      box-shadow: 0 8px 24px rgba(224,57,43,0.45), inset 0 -4px 0 rgba(0,0,0,0.25);
+      box-shadow: 0 6px 20px rgba(224,57,43,0.45), inset 0 -4px 0 rgba(0,0,0,0.25);
       touch-action: none; transition: transform 0.05s;
     }
     #fire:active { transform: scale(0.96); filter: brightness(1.15); }
     #fire:disabled { filter: grayscale(0.6) brightness(0.6); box-shadow: none; }
 
-    .disconnected #fire, .disconnected #pad, .disconnected #power-track { opacity: 0.4; pointer-events: none; }
+    /* ---------- Phone Draft Card Modal ---------- */
+    #phone-draft {
+      position: fixed; inset: 0; z-index: 25; display: none; flex-direction: column;
+      justify-content: center; gap: 12px; padding: 20px;
+      background: rgba(3,5,14,0.92); backdrop-filter: blur(8px);
+    }
+    #phone-draft.show { display: flex; }
+    .p-draft-btn {
+      background: rgba(255,255,255,0.06); border: 1px solid rgba(255,209,102,0.45);
+      border-radius: 14px; padding: 14px; text-align: left; color: #fff;
+    }
+
+    .disconnected #fire, .disconnected #pad, .disconnected #power-track, .disconnected #shield-btn { opacity: 0.4; pointer-events: none; }
   </style>
 </head>
 <body class="disconnected">
-  <!-- Entry gate: enter code + connection status -->
+  <!-- Entry gate -->
   <div id="gate">
     <h1>ORBITAL ARTILLERY</h1>
     <p>Enter the 4-character code shown on the screen.</p>
@@ -119,13 +164,35 @@
     <div class="room" id="room-label"></div>
   </header>
 
+  <div class="telem">
+    <div class="t-bar"><span>HP</span><div class="t-track"><div class="t-fill" id="hp-fill" style="width:100%"></div></div></div>
+    <div class="t-bar"><span>⚡</span><div class="t-track"><div class="t-fill" id="en-fill" style="width:100%"></div></div></div>
+  </div>
+
   <main>
-    <div class="pad-wrap">
+    <div class="weapons">
+      <button class="w-pill active" data-w="0">PLASMA</button>
+      <button class="w-pill" data-w="1">CLUSTER</button>
+      <button class="w-pill" data-w="2">SEISMIC</button>
+      <button class="w-pill" data-w="3">ANOMALY</button>
+    </div>
+
+    <div class="pad-row">
+      <div class="side-col">
+        <button class="mini-btn" id="crawl-left" title="Crawl Left">◀</button>
+        <button class="mini-btn" id="nudge-ccw" title="Aim -1.5°">-1°</button>
+      </div>
+
       <div id="pad">
+        <canvas id="radar" width="160" height="160"></canvas>
         <div class="cross"></div>
         <div id="barrel-hint"></div>
         <div id="knob"></div>
-        <div class="pad-label">AIM</div>
+      </div>
+
+      <div class="side-col">
+        <button class="mini-btn" id="crawl-right" title="Crawl Right">▶</button>
+        <button class="mini-btn" id="nudge-cw" title="Aim +1.5°">+1°</button>
       </div>
     </div>
 
@@ -138,7 +205,15 @@
     </div>
   </main>
 
-  <button id="fire" disabled>FIRE</button>
+  <div class="actions">
+    <button id="shield-btn" disabled>SHIELD</button>
+    <button id="fire" disabled>FIRE</button>
+  </div>
+
+  <div id="phone-draft">
+    <h2 style="margin:0; text-align:center; color:#ffd166;">CHOOSE AN UPGRADE</h2>
+    <div id="phone-draft-list" style="display:flex; flex-direction:column; gap:10px;"></div>
+  </div>
 
   <script src="/controller.js"></script>
   <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "dcd55be4ba404eac83191e48e76f4a94"}'></script><!-- End Cloudflare Web Analytics -->

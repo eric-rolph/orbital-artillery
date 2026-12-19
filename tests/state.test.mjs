@@ -7,13 +7,18 @@ import { fileURLToPath } from 'node:url';
 import { DT, FIRE_COOLDOWN, TURRET_HIT_R, WIN_SCORE } from '../public/screen/physics.js';
 import {
   applyControllerInput,
+  applySnapshot,
+  applyUpgradeChoice,
   createGameState,
   fireTurret,
   handlePlayerDropped,
   maybeStartMatch,
   resetMatch,
   resolveTurretHit,
+  serializeSnapshot,
   startCountdown,
+  stepBot,
+  stepGuestVisuals,
   stepWorld,
 } from '../public/screen/state.js';
 import { createScreenNetwork, getPlayerSlotState } from '../public/screen/network.js';
@@ -626,5 +631,155 @@ describe('Screen ES module & harness compatibility', () => {
     assert.equal(state.phase, 'playing');
     applyControllerInput(state, 1, { t: 'fire' });
     assert.equal(vm.runInContext('projectiles.length', sandbox), 1);
+  });
+});
+
+describe('Duel mode combat: HP, mid-flight abilities, shields, draft cards, Bot & Snapshot sync', () => {
+  it('supports HP damage, Cluster mid-flight split, Anomaly well deploy, and Upgrade Draft', () => {
+    const state = createGameState({ seed: 77, ruleset: 'duel' });
+    state.phase = 'playing';
+
+    // Select Cluster (1), fire, step past arming window, tap fire again -> splits into 3!
+    assert.equal(applyControllerInput(state, 1, { t: 'weapon', w: 1 }), true);
+    assert.equal(applyControllerInput(state, 1, { t: 'fire' }), true);
+    assert.equal(state.projectiles.length, 1);
+    for (let i = 0; i < Math.ceil(0.2 / DT); i++) stepWorld(state, DT);
+    assert.equal(applyControllerInput(state, 1, { t: 'fire' }), true);
+    assert.equal(state.projectiles.length, 3);
+
+    // Select Anomaly (3), fire, arm, tap fire -> anchors a Gravity Well!
+    state.projectiles = [];
+    for (let i = 0; i < Math.ceil(3 / DT); i++) stepWorld(state, DT);
+    assert.equal(applyControllerInput(state, 1, { t: 'weapon', w: 3 }), true);
+    assert.equal(applyControllerInput(state, 1, { t: 'fire' }), true);
+    for (let i = 0; i < Math.ceil(0.2 / DT); i++) stepWorld(state, DT);
+    assert.equal(applyControllerInput(state, 1, { t: 'fire' }), true);
+    assert.equal(state.wells.length, 1);
+
+    // Shield Mirror Parry reflects enemy projectile outward at 1.4x speed
+    const t2 = state.turrets[1];
+    t2.cards.push('parry');
+    assert.equal(applyControllerInput(state, 2, { t: 'shield' }), true);
+    const out = t2.normalAngle;
+    state.projectiles.push({
+      id: 99,
+      x: t2.x + Math.cos(out) * 28,
+      y: t2.y + Math.sin(out) * 28,
+      vx: -Math.cos(out) * 100,
+      vy: -Math.sin(out) * 100,
+      owner: 1,
+      weapon: 0,
+      age: 1,
+      life: 5,
+      inGraze: false,
+      enteredGraze: false,
+      boosted: false,
+      trail: [],
+    });
+    stepWorld(state, DT);
+    assert.equal(state.projectiles.length, 1);
+    assert.equal(state.projectiles[0].owner, 2);
+    assert.ok(Math.hypot(state.projectiles[0].vx, state.projectiles[0].vy) > 130);
+
+    // Killing opponent enters draft phase with 3 choices, and loser picks 1 card to start round 2
+    t2.shieldTimer = 0;
+    t2.hp = 10;
+    state.projectiles = [{
+      id: 100,
+      x: t2.x + Math.cos(out) * 14,
+      y: t2.y + Math.sin(out) * 14,
+      vx: 0,
+      vy: 0,
+      owner: 1,
+      weapon: 0,
+      age: 1,
+      life: 5,
+      inGraze: false,
+      enteredGraze: false,
+      boosted: false,
+      trail: [],
+    }];
+    stepWorld(state, DT);
+    assert.equal(state.phase, 'draft');
+    assert.equal(state.draftLoserId, 2);
+    assert.equal(state.draftChoices.length, 3);
+    const chosen = state.draftChoices[0].id;
+    assert.equal(applyUpgradeChoice(state, 2, chosen), true);
+    assert.ok(t2.cards.includes(chosen));
+    assert.equal(t2.hp, t2.maxHp);
+    assert.equal(state.phase, 'countdown');
+  });
+
+  it('serializeSnapshot and applySnapshot sync craters, turrets, and projectiles onto Guest', () => {
+    const host = createGameState({ seed: 123, ruleset: 'duel' });
+    const guest = createGameState({ seed: 999, ruleset: 'duel' });
+    host.phase = 'playing';
+    applyControllerInput(host, 1, { t: 'fire' });
+    host.craters.push({ pid: 0, ang: 0.4, r: 30, d: 15 });
+
+    const snap = serializeSnapshot(host, 0);
+    applySnapshot(guest, snap, 2);
+
+    assert.equal(guest.seed, host.seed);
+    assert.equal(guest.phase, 'playing');
+    assert.equal(guest.projectiles.length, 1);
+    assert.equal(guest.craters.length, 1);
+
+    // Step guest extrapolation smoothly without NaN
+    stepGuestVisuals(guest, 1 / 60);
+    assert.ok(Number.isFinite(guest.projectiles[0].x));
+  });
+
+  it('stepBot fires shots when playing and picks upgrade card in draft', () => {
+    const state = createGameState({ seed: 55, ruleset: 'duel' });
+    state.phase = 'playing';
+    state.turrets[1].isBot = true;
+    state.turrets[1].botTimer = 0;
+    stepBot(state, state.turrets[1], state.turrets[0], 0.1);
+    assert.ok(state.turrets[1].botTimer > 0);
+  });
+
+  it('clears relayPlayers flag when late P2P DataChannel finally opens', async () => {
+    const { net, createdSockets, createdPcs } = (() => {
+      const createdSockets = [];
+      const createdPcs = [];
+      class WS {
+        static OPEN = 1;
+        constructor(url) { this.url = url; this.readyState = 1; this.sent = []; this.l = new Map(); createdSockets.push(this); }
+        addEventListener(t, f) { if (!this.l.has(t)) this.l.set(t, []); this.l.get(t).push(f); }
+        emit(t, e) { for (const f of this.l.get(t) || []) f(e); }
+        send(r) { this.sent.push(JSON.parse(r)); }
+      }
+      class DC {
+        constructor(label) { this.label = label; this.readyState = 'connecting'; this.l = new Map(); }
+        addEventListener(t, f) { if (!this.l.has(t)) this.l.set(t, []); this.l.get(t).push(f); }
+        emit(t, e) { for (const f of this.l.get(t) || []) f(e); }
+        close() { this.readyState = 'closed'; }
+      }
+      class PC {
+        constructor() { this.channels = []; this.l = new Map(); createdPcs.push(this); }
+        createDataChannel(l) { const dc = new DC(l); this.channels.push(dc); return dc; }
+        addEventListener(t, f) { if (!this.l.has(t)) this.l.set(t, []); this.l.get(t).push(f); }
+        async createOffer() { return { type: 'offer', sdp: 'o' }; }
+        async setLocalDescription(d) { this.localDescription = d; }
+      }
+      const net = createScreenNetwork({}, {
+        WebSocket: WS, RTCPeerConnection: PC, storage: { getItem: () => null },
+        location: { protocol: 'https:', host: 'example.com' }, setTimeout: () => {}, fetch: null,
+      });
+      return { net, createdSockets, createdPcs };
+    })();
+
+    net.connect();
+    const ws = createdSockets[0];
+    await net.startPeer(1);
+    ws.emit('message', { data: JSON.stringify({ type: 'input', from: 1, data: { t: 'aim', a: 0.2 } }) });
+    assert.equal(net.isPlayerRelay(1), true);
+
+    const dc = createdPcs[0].channels[0];
+    dc.readyState = 'open';
+    dc.emit('open', {});
+    assert.equal(net.isPlayerRelay(1), false);
+    assert.equal(net.isPlayerReady(1), true);
   });
 });

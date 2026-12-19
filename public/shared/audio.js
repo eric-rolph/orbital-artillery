@@ -1,0 +1,243 @@
+/* ==========================================================================
+ * Orbital Artillery — Procedural Web Audio Synthesizer
+ * ==========================================================================
+ *
+ * Zero-dependency Web Audio synth providing tactile feedback for launches,
+ * sun-graze plasma boosts, mid-flight abilities, shield parries, craters,
+ * solar flares, and score transitions. Safe no-op in headless/test runtimes.
+ * ========================================================================== */
+
+export function createAudioEngine(win = globalThis) {
+  let ctx = null;
+  let muted = false;
+  let noiseBuf = null;
+  let lastTickAt = 0;
+
+  try {
+    muted = win.localStorage?.getItem('oa-muted') === '1';
+  } catch {}
+
+  function ensureContext() {
+    if (muted) return null;
+    if (ctx) {
+      if (ctx.state === 'suspended') {
+        try { ctx.resume(); } catch {}
+      }
+      return ctx;
+    }
+    const Ctor = win.AudioContext || win.webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      ctx = new Ctor();
+      // Pre-build 1s white-noise buffer for explosions/thrusters.
+      noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  function unlock() {
+    ensureContext();
+  }
+
+  function setMuted(next) {
+    muted = !!next;
+    try { win.localStorage?.setItem('oa-muted', muted ? '1' : '0'); } catch {}
+    return muted;
+  }
+
+  function isMuted() {
+    return muted;
+  }
+
+  function noiseBurst(c, startTime, duration, freqStart, freqEnd, gainPeak, q = 1.2) {
+    if (!noiseBuf) return;
+    const src = c.createBufferSource();
+    src.buffer = noiseBuf;
+    const filter = c.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.setValueAtTime(q, startTime);
+    filter.frequency.setValueAtTime(freqStart, startTime);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), startTime + duration);
+    const gain = c.createGain();
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(gainPeak, startTime + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(c.destination);
+    src.start(startTime);
+    src.stop(startTime + duration + 0.02);
+  }
+
+  function tone(c, type, fStart, fEnd, duration, gainPeak, delay = 0) {
+    const t0 = c.currentTime + delay;
+    const osc = c.createOscillator();
+    const gain = c.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(25, fStart), t0);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(25, fEnd), t0 + duration);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.linearRampToValueAtTime(gainPeak, t0 + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+    osc.connect(gain);
+    gain.connect(c.destination);
+    osc.start(t0);
+    osc.stop(t0 + duration + 0.02);
+  }
+
+  function fire(weaponId = 0, power = 0.5) {
+    const c = ensureContext();
+    if (!c) return;
+    const t0 = c.currentTime;
+    const pScale = 0.8 + power * 0.45;
+    if (weaponId === 2) {
+      // Seismic heavy mortar
+      tone(c, 'sawtooth', 140 * pScale, 36, 0.28, 0.22);
+      noiseBurst(c, t0, 0.22, 650, 120, 0.20, 0.8);
+    } else if (weaponId === 3) {
+      // Anomaly launcher
+      tone(c, 'triangle', 420 * pScale, 150, 0.22, 0.16);
+      tone(c, 'sine', 680, 320, 0.18, 0.10, 0.02);
+    } else if (weaponId === 1) {
+      // Cluster crisp launch
+      tone(c, 'square', 310 * pScale, 110, 0.14, 0.12);
+      noiseBurst(c, t0, 0.12, 1400, 320, 0.12, 1.4);
+    } else {
+      // Classic plasma punch
+      tone(c, 'triangle', 260 * pScale, 68, 0.18, 0.18);
+      noiseBurst(c, t0, 0.14, 1100, 240, 0.14, 1.1);
+    }
+  }
+
+  function graze() {
+    const c = ensureContext();
+    if (!c) return;
+    const t0 = c.currentTime;
+    // Shimmering harmonic surge
+    tone(c, 'sawtooth', 260, 780, 0.36, 0.12, 0);
+    tone(c, 'sine', 390, 1170, 0.38, 0.12, 0.02);
+    noiseBurst(c, t0, 0.28, 800, 3400, 0.10, 2.2);
+  }
+
+  function split() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sine', 520, 920, 0.08, 0.12, 0);
+    tone(c, 'sine', 660, 1180, 0.09, 0.11, 0.04);
+    tone(c, 'sine', 820, 1420, 0.10, 0.10, 0.08);
+  }
+
+  function retro() {
+    const c = ensureContext();
+    if (!c) return;
+    noiseBurst(c, c.currentTime, 0.14, 2400, 500, 0.13, 1.8);
+    tone(c, 'triangle', 480, 180, 0.12, 0.11);
+  }
+
+  function airburst() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sawtooth', 200, 48, 0.24, 0.20);
+    noiseBurst(c, c.currentTime, 0.26, 900, 110, 0.22, 0.9);
+  }
+
+  function wellDeploy() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sine', 340, 58, 0.45, 0.20);
+    tone(c, 'triangle', 680, 116, 0.35, 0.10, 0.02);
+  }
+
+  function impact(intensity = 0.6, onTurret = false) {
+    const c = ensureContext();
+    if (!c) return;
+    const t0 = c.currentTime;
+    const vol = Math.min(0.28, 0.10 + intensity * 0.16);
+    noiseBurst(c, t0, 0.26 + intensity * 0.18, onTurret ? 1200 : 700, 75, vol, 0.8);
+    tone(c, 'sine', onTurret ? 180 : 120, 32, 0.28, vol * 1.1);
+    if (onTurret) {
+      tone(c, 'sawtooth', 420, 95, 0.18, vol * 0.5, 0.01);
+    }
+  }
+
+  function shieldUp() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sine', 380, 760, 0.14, 0.12);
+  }
+
+  function parry() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'triangle', 980, 1840, 0.14, 0.16, 0);
+    tone(c, 'sine', 1470, 2200, 0.22, 0.14, 0.03);
+  }
+
+  function vaporize() {
+    const c = ensureContext();
+    if (!c) return;
+    noiseBurst(c, c.currentTime, 0.22, 3200, 900, 0.10, 2.5);
+  }
+
+  function pickup() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sine', 523.25, 659.25, 0.11, 0.13, 0);
+    tone(c, 'sine', 659.25, 1046.5, 0.18, 0.13, 0.07);
+  }
+
+  function flareWarn() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sawtooth', 180, 240, 0.24, 0.09, 0);
+    tone(c, 'sawtooth', 180, 240, 0.24, 0.09, 0.35);
+  }
+
+  function flareBoom() {
+    const c = ensureContext();
+    if (!c) return;
+    tone(c, 'sawtooth', 160, 40, 0.65, 0.22);
+    noiseBurst(c, c.currentTime, 0.65, 1200, 140, 0.18, 1.0);
+  }
+
+  function roundWin(isMatchWin = false) {
+    const c = ensureContext();
+    if (!c) return;
+    const notes = isMatchWin ? [523.25, 659.25, 783.99, 1046.5] : [440, 554.37, 659.25];
+    notes.forEach((f, idx) => tone(c, 'triangle', f, f * 1.005, 0.28, 0.14, idx * 0.09));
+  }
+
+  function tick() {
+    const c = ensureContext();
+    if (!c) return;
+    const now = performance.now ? performance.now() : Date.now();
+    if (now - lastTickAt < 45) return;
+    lastTickAt = now;
+    tone(c, 'sine', 960, 720, 0.025, 0.03);
+  }
+
+  return {
+    unlock,
+    setMuted,
+    isMuted,
+    fire,
+    graze,
+    split,
+    retro,
+    airburst,
+    wellDeploy,
+    impact,
+    shieldUp,
+    parry,
+    vaporize,
+    pickup,
+    flareWarn,
+    flareBoom,
+    roundWin,
+    tick,
+  };
+}

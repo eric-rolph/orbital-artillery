@@ -1,25 +1,13 @@
 /* ==========================================================================
- * Orbital Artillery — SMARTPHONE CONTROLLER
- * ==========================================================================
- *
- * The phone is a dumb, low-latency gamepad. Flow:
- *   1. Open a WebSocket to the signaling DO:  /join?code=ABCD
- *   2. Receive a player id, then act as the WebRTC ANSWERER: the Screen sends us
- *      an SDP offer (it created the DataChannel), we answer, we trickle ICE.
- *   3. The moment the DataChannel opens we stop touching the WebSocket for
- *      gameplay and stream touch input straight to the Screen over P2P WebRTC.
- *
- * We send only three tiny message shapes, coalesced to one send per animation
- * frame so a fast-moving thumb can't flood the channel:
- *      { t:'aim',   a:<radians> }   – barrel angle
- *      { t:'power', p:<0..1> }      – muzzle power
- *      { t:'fire' }                 – shoot (sent immediately, not coalesced)
+ * Orbital Artillery — SMART HAPTIC CONTROLLER
  * ========================================================================== */
 
 'use strict';
 
-const RTC_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+const DEFAULT_RTC_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
 const PLAYER_COLORS = { 1: '#ff6b6b', 2: '#4dd0ff' };
+
+let rtcConfig = DEFAULT_RTC_CONFIG;
 
 // ------- Connection state -------
 let ws = null;
@@ -27,31 +15,37 @@ let pc = null;
 let channel = null;
 let playerId = null;
 let roomCode = '';
-let pendingIce = []; // ICE candidates that arrive before our remote description is set
-// Re-entrancy latch for connect(). MUST be declared before the boot IIFE runs:
-// the QR deep-link path calls connect() during init, and a `let` further down
-// the file would still be in its temporal dead zone → ReferenceError that also
-// kills the rest of init() (including the CONNECT button's click handler).
+let pendingIce = [];
 let connecting = false;
 
 // ------- Relay fallback state -------
-// P2P is the primary transport, but STUN alone cannot punch every network
-// (phone on cellular, Wi-Fi AP/client isolation, symmetric NAT). If the data
-// channel hasn't opened shortly after joining — or the connection outright
-// fails — we fall back to sending inputs over the signaling WebSocket, which
-// the Durable Object forwards to the screen. Latency is a hop higher but the
-// game always works. `?relay=1` forces this path (testing / stubborn networks).
 const FORCE_RELAY = new URL(location.href).searchParams.get('relay') === '1';
 const RELAY_FALLBACK_MS = 4000;
 let relayMode = false;
 let relayTimer = null;
-let screenOnline = true; // flips on 'screen-disconnected' so relay doesn't talk to nobody
+let screenOnline = true;
 
 // ------- Input state (streamed to the Screen) -------
-let aim = 0;          // radians
-let power = 0.5;      // 0..1
+let aim = 0;
+let power = 0.5;
 let aimDirty = false;
 let powerDirty = false;
+let aimInitializedFromUser = false;
+let selectedWeapon = 0;
+let lastDraftKey = '';
+
+// ------- Card definitions for phone draft UI -------
+const CARD_LABELS = {
+  ricochet: ['RICOCHET CORE', 'Shells bounce off arena borders +25% dmg.'],
+  siphon: ['SOLAR SIPHON', 'Sun Graze heals +22 HP and +1.2 Energy.'],
+  twin: ['TWIN SALVO', 'Launch a trailing companion micro-comet.'],
+  crater: ['SEISMIC PAYLOAD', '+35% splash radius & 1.7x crater carving.'],
+  parry: ['MIRROR PARRY', 'Shield reflects enemy shells back at 1.4x speed!'],
+  capacitor: ['OVERCLOCK CORE', '+1 Max Energy & +45% faster recharge.'],
+  seeker: ['MAGNETIC WARHEAD', 'Shells home within 130px of enemy turret.'],
+  boots: ['THRUSTER TREADS', '1.8x crawl speed, fast fuel & +25 Max HP.'],
+  velocity: ['RAIL BARREL', '+22% muzzle speed & +45% targeting radar.'],
+};
 
 // ==========================  DOM  ==========================
 const gate = document.getElementById('gate');
@@ -61,7 +55,11 @@ const connectBtn = document.getElementById('connect-btn');
 const whoLabel = document.getElementById('who-label');
 const roomLabel = document.getElementById('room-label');
 const badge = document.getElementById('badge');
+const hpFill = document.getElementById('hp-fill');
+const enFill = document.getElementById('en-fill');
 const pad = document.getElementById('pad');
+const radarCanvas = document.getElementById('radar');
+const radarCtx = radarCanvas ? radarCanvas.getContext('2d') : null;
 const knob = document.getElementById('knob');
 const barrelHint = document.getElementById('barrel-hint');
 const powerTrack = document.getElementById('power-track');
@@ -69,12 +67,17 @@ const powerFill = document.getElementById('power-fill');
 const powerThumb = document.getElementById('power-thumb');
 const powerPct = document.getElementById('power-pct');
 const fireBtn = document.getElementById('fire');
+const shieldBtn = document.getElementById('shield-btn');
+const crawlLeftBtn = document.getElementById('crawl-left');
+const crawlRightBtn = document.getElementById('crawl-right');
+const nudgeCcwBtn = document.getElementById('nudge-ccw');
+const nudgeCwBtn = document.getElementById('nudge-cw');
+const weaponPills = Array.from(document.querySelectorAll('.w-pill'));
+const phoneDraft = document.getElementById('phone-draft');
+const phoneDraftList = document.getElementById('phone-draft-list');
 
 // ==========================  BOOT  ==========================
-// If the deep link carried ?code=ABCD (e.g. from the QR code), auto-connect.
 (function init() {
-  // Wire the manual controls FIRST: if anything below (e.g. the auto-connect)
-  // ever throws, the CONNECT button must still work as the fallback.
   codeInput.addEventListener('input', () => {
     codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 4);
   });
@@ -85,7 +88,6 @@ const fireBtn = document.getElementById('fire');
   });
   codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') connectBtn.click(); });
 
-  // QR deep link: ?code=ABCD pre-fills and auto-connects.
   const url = new URL(location.href);
   const code = (url.searchParams.get('code') || '').toUpperCase();
   if (/^[A-Z2-9]{4}$/.test(code)) {
@@ -94,11 +96,20 @@ const fireBtn = document.getElementById('fire');
   }
 })();
 
+async function refreshIceConfig() {
+  try {
+    const resp = await fetch('/api/ice');
+    if (resp && resp.ok) {
+      const data = await resp.json();
+      if (Array.isArray(data && data.iceServers) && data.iceServers.length > 0) {
+        rtcConfig = { iceServers: data.iceServers };
+      }
+    }
+  } catch {}
+}
+
 // ==========================  SIGNALING  ==========================
 function connect(code) {
-  // Guard against stacking: a second CONNECT tap (or ?code auto-connect racing
-  // a manual tap) must not open a duplicate WebSocket + RTCPeerConnection on
-  // top of a live attempt — the duplicates would corrupt the handshake.
   if (connecting) return;
   connecting = true;
   connectBtn.disabled = true;
@@ -107,12 +118,14 @@ function connect(code) {
   gateMsg.textContent = '';
   gateMsg.innerHTML = '<div class="spinner"></div>';
 
+  refreshIceConfig();
+
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const sock = new WebSocket(`${proto}://${location.host}/api/join?code=${code}`);
   ws = sock;
 
   sock.addEventListener('message', async (ev) => {
-    if (ws !== sock) return; // superseded by a newer connection attempt
+    if (ws !== sock) return;
     const msg = JSON.parse(ev.data);
     switch (msg.type) {
       case 'joined':
@@ -122,12 +135,16 @@ function connect(code) {
       case 'signal':
         await handleSignal(msg.data);
         break;
+      case 'state':
+        handleScreenState(msg.data);
+        break;
+      case 'event':
+        handleScreenEvent(msg.data);
+        break;
       case 'error':
         failGate(msg.message || 'Could not join room.');
         break;
       case 'screen-disconnected':
-        // Informational — STAY in the room. If the host refreshes the screen,
-        // the DO replays our presence and a fresh offer revives us in place.
         screenOnline = false;
         showGateError('The screen went offline — waiting for it to come back…');
         setDisconnected();
@@ -139,14 +156,10 @@ function connect(code) {
     if (ws === sock) failGate('Connection error. Check the code and try again.');
   });
   sock.addEventListener('close', () => {
-    // Never made it into a room (and no specific error already shown) —
-    // surface a generic one. failGate() nulls `ws` first, so the specific
-    // server-sent error above can't be overwritten by this generic path.
     if (ws === sock && !playerId) failGate('Could not reach the room. Check the code.');
   });
 }
 
-/** Tear down a failed/duplicate attempt so the user can simply try again. */
 function failGate(text) {
   const oldWs = ws, oldPc = pc;
   ws = null; pc = null; channel = null; playerId = null; pendingIce = [];
@@ -165,7 +178,6 @@ function showGateError(text) {
   gateMsg.textContent = text;
 }
 
-/** We have a player id — build the (answerer) peer connection and reveal the UI. */
 function onJoined() {
   const color = PLAYER_COLORS[playerId] || '#7cc4ff';
   document.documentElement.style.setProperty('--p', color);
@@ -173,8 +185,6 @@ function onJoined() {
   roomLabel.textContent = `ROOM ${roomCode}`;
   badge.style.background = color;
 
-  // Progress feedback: the join succeeded; the P2P handshake is next. If it
-  // stalls, the relay fallback below activates the controls anyway.
   gateMsg.innerHTML = '<div class="spinner"></div>';
   gateMsg.append(` Joined as Player ${playerId} — linking to the screen…`);
 
@@ -186,16 +196,14 @@ function onJoined() {
   }
 }
 
-/** Arm the P2P-didn't-make-it timer. Cleared the moment the channel opens. */
 function scheduleRelayFallback() {
   clearTimeout(relayTimer);
   relayTimer = setTimeout(() => {
-    if (channel && channel.readyState === 'open') return; // P2P made it after all
+    if (channel && channel.readyState === 'open') return;
     engageRelay();
   }, RELAY_FALLBACK_MS);
 }
 
-/** Switch input transport to the DO's WebSocket relay and unlock the controls. */
 function engageRelay() {
   if (relayMode) return;
   if (!ws || ws.readyState !== WebSocket.OPEN || !playerId || !screenOnline) return;
@@ -204,41 +212,31 @@ function engageRelay() {
   activateControls();
 }
 
-/**
- * Create our RTCPeerConnection as the ANSWERER. We do NOT create a data channel;
- * the Screen (offerer) already put one in its offer, so we receive it via
- * `ondatachannel`. We create the PC eagerly so it exists before the offer lands.
- */
 function createPeer() {
-  // Capture the instance: listeners must ignore events from a connection that
-  // has since been replaced (see the rebuild path in handleSignal), instead of
-  // reading whatever the module-level `pc` currently points at.
-  const myPc = new RTCPeerConnection(RTC_CONFIG);
+  const myPc = new RTCPeerConnection(rtcConfig);
   pc = myPc;
 
-  // Trickle our ICE candidates back to the Screen (DO infers the target = screen).
   myPc.addEventListener('icecandidate', (e) => {
     if (pc === myPc && e.candidate) wsSignal({ candidate: e.candidate });
   });
 
-  // The Screen's data channel arrives here.
   myPc.addEventListener('datachannel', (e) => {
     if (pc !== myPc) return;
     channel = e.channel;
     channel.addEventListener('open', onChannelOpen);
     channel.addEventListener('close', onChannelClose);
+    channel.addEventListener('message', (ev) => {
+      if (channel !== e.channel) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === 'state') handleScreenState(msg.data);
+      else if (msg.type === 'event') handleScreenEvent(msg.data);
+    });
   });
 
   myPc.addEventListener('connectionstatechange', () => {
-    if (pc !== myPc) return; // superseded by a newer connection
-    // 'disconnected' is TRANSIENT — a Wi-Fi/cellular handoff drives ICE to
-    // 'disconnected' for a couple seconds and back, WITHOUT the data channel
-    // ever closing. Treating it as terminal would permanently brick the
-    // controls (nothing re-fires the channel's 'open' event afterwards). Only
-    // 'failed'/'closed' are dead; on recovery, restore the UI.
+    if (pc !== myPc) return;
     if (['failed', 'closed'].includes(myPc.connectionState)) {
-      // Dead P2P — degrade to the relay right away instead of waiting out
-      // the fallback timer (or bricking if it already fired and failed).
       if (ws && ws.readyState === WebSocket.OPEN && playerId && screenOnline) engageRelay();
       else setDisconnected();
     } else if (myPc.connectionState === 'connected' && channel && channel.readyState === 'open') {
@@ -247,20 +245,12 @@ function createPeer() {
   });
 }
 
-/** Handle an inbound SDP offer or ICE candidate from the Screen. */
 async function handleSignal(data) {
-  // Shape-check first — the DO relays this payload opaquely.
   if (!data || typeof data !== 'object') return;
-  // Any signal proves a screen is alive again (e.g. after a refresh).
   screenOnline = true;
-  // Forced relay mode never builds a peer connection at all.
   if (FORCE_RELAY) return;
 
   if (data.sdp) {
-    // A fresh OFFER while we already hold a completed session means the Screen
-    // rebuilt its peer connection (page refresh / room takeover). The old
-    // session is dead — start over with a clean RTCPeerConnection rather than
-    // trying to apply a foreign SDP as a renegotiation.
     if (pc && pc.remoteDescription) {
       const oldPc = pc;
       pc = null; channel = null; pendingIce = [];
@@ -268,17 +258,15 @@ async function handleSignal(data) {
     }
     if (!pc) createPeer();
 
-    // The Screen's OFFER. Answer it.
     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     wsSignal({ sdp: pc.localDescription });
-    // Flush any ICE candidates that beat the offer here.
     for (const c of pendingIce.splice(0)) {
       try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (err) { console.warn('ICE add failed', err); }
     }
   } else if (data.candidate) {
-    if (!pc) createPeer(); // candidate raced ahead of the offer — queue below
+    if (!pc) createPeer();
     if (pc.remoteDescription && pc.remoteDescription.type) {
       try { await pc.addIceCandidate(new RTCIceCandidate(data.candidate)); } catch (err) { console.warn('ICE add failed', err); }
     } else {
@@ -287,18 +275,138 @@ async function handleSignal(data) {
   }
 }
 
-/** Send a signaling payload up to the Screen through the DO (only during handshake). */
 function wsSignal(data) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'signal', data }));
   }
 }
 
+// ==========================  SCREEN TELEMETRY & RADAR  ==========================
+function handleScreenState(snap) {
+  if (!snap || snap.t !== 'snap' || !playerId) return;
+  const me = snap.tu && snap.tu[playerId - 1];
+  if (!me) return;
+
+  if (!aimInitializedFromUser && Number.isFinite(me.aim)) {
+    updateAimVisuals(me.aim);
+  }
+
+  if (hpFill) {
+    const hpPct = Math.max(0, Math.min(100, Math.round((me.hp / (me.mhp || 100)) * 100)));
+    hpFill.style.width = hpPct + '%';
+  }
+  if (enFill) {
+    const enPct = Math.max(0, Math.min(100, Math.round((me.en / (me.men || 3)) * 100)));
+    enFill.style.width = enPct + '%';
+  }
+  if (shieldBtn) {
+    shieldBtn.disabled = me.shCd > 0 || snap.ph !== 'playing';
+    shieldBtn.textContent = me.shCd > 0 ? `${Math.ceil(me.shCd)}s` : 'SHIELD';
+  }
+
+  // Dynamic FIRE button hint when special shell is mid-flight
+  const armed = (snap.pr || []).find(
+    (p) => p.o === playerId && !p.ab && !p.ch && p.ag >= 0.14 && p.w > 0,
+  );
+  if (armed) {
+    fireBtn.textContent = armed.w === 1 ? 'SPLIT!' : armed.w === 2 ? 'BURST!' : 'ANCHOR!';
+  } else {
+    fireBtn.textContent = 'FIRE';
+  }
+
+  // Phone Upgrade Draft UI when YOU lost the round!
+  if (snap.ph === 'draft' && snap.dl === playerId && Array.isArray(snap.dc)) {
+    const key = `${snap.rn}:${snap.dc.join(',')}`;
+    if (lastDraftKey !== key) {
+      lastDraftKey = key;
+      phoneDraftList.innerHTML = '';
+      snap.dc.forEach((cid) => {
+        const info = CARD_LABELS[cid] || [cid.toUpperCase(), 'Solar upgrade'];
+        const btn = document.createElement('button');
+        btn.className = 'p-draft-btn';
+        btn.innerHTML = `<div style="font-weight:800; color:#ffd166;">${info[0]}</div><div style="font-size:0.82rem; opacity:0.8;">${info[1]}</div>`;
+        btn.addEventListener('click', () => {
+          send({ t: 'upgrade', c: cid });
+          haptic(35);
+        });
+        phoneDraftList.appendChild(btn);
+      });
+    }
+    phoneDraft.classList.add('show');
+  } else {
+    lastDraftKey = '';
+    phoneDraft.classList.remove('show');
+  }
+
+  drawMiniRadar(snap);
+}
+
+function handleScreenEvent(ev) {
+  if (!ev || !ev.type) return;
+  if (ev.type === 'graze' && ev.playerId === playerId) haptic([25, 35, 55]);
+  else if (ev.type === 'hit' && ev.targetId === playerId) haptic(90);
+  else if (ev.type === 'parry' && ev.playerId === playerId) haptic([20, 20, 20]);
+}
+
+function drawMiniRadar(snap) {
+  if (!radarCtx) return;
+  const w = radarCanvas.width;
+  const h = radarCanvas.height;
+  const cx = w / 2;
+  const cy = h / 2;
+  const scale = (w * 0.44) / 550;
+
+  radarCtx.clearRect(0, 0, w, h);
+
+  // Orbit rings
+  radarCtx.strokeStyle = 'rgba(255,255,255,0.10)';
+  radarCtx.lineWidth = 1;
+  radarCtx.beginPath();
+  radarCtx.ellipse(cx, cy, 280 * scale, 175 * scale, 0, 0, Math.PI * 2);
+  radarCtx.stroke();
+  radarCtx.beginPath();
+  radarCtx.ellipse(cx, cy, 470 * scale, 345 * scale, 0, 0, Math.PI * 2);
+  radarCtx.stroke();
+
+  // Central sun
+  radarCtx.fillStyle = '#ffd166';
+  radarCtx.beginPath();
+  radarCtx.arc(cx, cy, 6, 0, Math.PI * 2);
+  radarCtx.fill();
+
+  const st = snap.st || 0;
+  const periodScale = snap.mu === 'overdrive' ? 0.52 : 1;
+  const p0w = (Math.PI * 2) / (30 * periodScale);
+  const p1w = (Math.PI * 2) / (48 * periodScale);
+  const p0x = cx + Math.cos(p0w * st) * 280 * scale;
+  const p0y = cy + Math.sin(p0w * st) * 175 * scale;
+  const p1x = cx + Math.cos(p1w * st + Math.PI) * 470 * scale;
+  const p1y = cy + Math.sin(p1w * st + Math.PI) * 345 * scale;
+
+  radarCtx.fillStyle = '#ff6b6b';
+  radarCtx.beginPath();
+  radarCtx.arc(p0x, p0y, 5, 0, Math.PI * 2);
+  radarCtx.fill();
+
+  radarCtx.fillStyle = '#4dd0ff';
+  radarCtx.beginPath();
+  radarCtx.arc(p1x, p1y, 5, 0, Math.PI * 2);
+  radarCtx.fill();
+
+  // Local player aim line on radar
+  const myX = playerId === 1 ? p0x : p1x;
+  const myY = playerId === 1 ? p0y : p1y;
+  radarCtx.strokeStyle = PLAYER_COLORS[playerId] || '#fff';
+  radarCtx.lineWidth = 2;
+  radarCtx.beginPath();
+  radarCtx.moveTo(myX, myY);
+  radarCtx.lineTo(myX + Math.cos(aim) * (16 + power * 24), myY + Math.sin(aim) * (16 + power * 24));
+  radarCtx.stroke();
+}
+
 // ==========================  CHANNEL LIFECYCLE  ==========================
-// Note: also invoked event-less from the ICE-recovery branch in createPeer().
 function onChannelOpen(e) {
-  if (e && channel && e.target !== channel) return; // stale channel of a replaced pc
-  // P2P is live — it always wins over the relay (lower latency, zero server).
+  if (e && channel && e.target !== channel) return;
   clearTimeout(relayTimer);
   relayMode = false;
   roomLabel.textContent = `ROOM ${roomCode}`;
@@ -312,22 +420,18 @@ function haptic(ms) {
   try { navigator.vibrate(ms); } catch {}
 }
 
-/** Unlock the gamepad UI — shared by the P2P and relay activation paths. */
 function activateControls() {
   gate.classList.add('hidden');
   document.body.classList.remove('disconnected');
   fireBtn.disabled = false;
+  if (shieldBtn) shieldBtn.disabled = false;
   whoLabel.textContent = `PLAYER ${playerId}`;
-  // Push the initial aim/power so the Screen matches the dial on first paint.
-  aimDirty = powerDirty = true;
+  powerDirty = true;
   haptic(30);
 }
 
 function onChannelClose(e) {
-  // Only react if the CURRENT channel closed (or none replaced it yet) — the
-  // old channel of a rebuilt connection closing must not brick the new one.
   if (channel && e && e.target !== channel) return;
-  // P2P died mid-game — degrade to the relay rather than bricking, if we can.
   if (ws && ws.readyState === WebSocket.OPEN && playerId && screenOnline) engageRelay();
   else setDisconnected();
 }
@@ -335,16 +439,15 @@ function onChannelClose(e) {
 function setDisconnected() {
   document.body.classList.add('disconnected');
   fireBtn.disabled = true;
+  if (shieldBtn) shieldBtn.disabled = true;
   whoLabel.textContent = 'DISCONNECTED';
 }
 
-/** True if we currently have ANY way to reach the screen. */
 function transportUp() {
   if (channel && channel.readyState === 'open') return true;
   return relayMode && ws && ws.readyState === WebSocket.OPEN;
 }
 
-/** Send one input packet over the best live transport (P2P first, then relay). */
 function send(obj) {
   if (channel && channel.readyState === 'open') {
     try { channel.send(JSON.stringify(obj)); return; } catch {}
@@ -354,9 +457,7 @@ function send(obj) {
   }
 }
 
-// ==========================  INPUT: AIM DIAL  ==========================
-// The pad is a rotary dial. Touching/dragging sets the barrel ANGLE (magnitude is
-// ignored). The knob and a barrel hint always sit on the rim in the aim direction.
+// ==========================  INPUT: AIM DIAL + FINE NUDGE  ==========================
 let padActive = false;
 
 function padAngleFromEvent(clientX, clientY) {
@@ -366,16 +467,18 @@ function padAngleFromEvent(clientX, clientY) {
   return Math.atan2(clientY - cy, clientX - cx);
 }
 
-function setAim(a) {
+function updateAimVisuals(a) {
   aim = a;
-  aimDirty = true;
-  // Visual: place the knob on the rim (radius ~ 37% of pad) and rotate the hint.
   const rimPct = 37;
-  const kx = 50 + Math.cos(a) * rimPct;
-  const ky = 50 + Math.sin(a) * rimPct;
-  knob.style.left = kx + '%';
-  knob.style.top = ky + '%';
+  knob.style.left = (50 + Math.cos(a) * rimPct) + '%';
+  knob.style.top = (50 + Math.sin(a) * rimPct) + '%';
   barrelHint.style.transform = `rotate(${a}rad)`;
+}
+
+function setAim(a) {
+  aimInitializedFromUser = true;
+  aimDirty = true;
+  updateAimVisuals(a);
 }
 
 function onPadStart(e) {
@@ -396,10 +499,35 @@ pad.addEventListener('touchstart', onPadStart, { passive: false });
 pad.addEventListener('touchmove', onPadMove, { passive: false });
 pad.addEventListener('touchend', onPadEnd);
 pad.addEventListener('touchcancel', onPadEnd);
-// Mouse fallback so the controller is testable on a laptop.
 pad.addEventListener('mousedown', onPadStart);
 window.addEventListener('mousemove', onPadMove);
 window.addEventListener('mouseup', onPadEnd);
+
+nudgeCcwBtn?.addEventListener('click', () => { setAim(aim - 0.026); haptic(8); });
+nudgeCwBtn?.addEventListener('click', () => { setAim(aim + 0.026); haptic(8); });
+
+function bindCrawl(el, dir) {
+  if (!el) return;
+  const start = (e) => { e.preventDefault(); send({ t: 'move', d: dir }); };
+  const stop = () => { send({ t: 'move', d: 0 }); };
+  el.addEventListener('touchstart', start, { passive: false });
+  el.addEventListener('touchend', stop);
+  el.addEventListener('touchcancel', stop);
+  el.addEventListener('mousedown', start);
+  el.addEventListener('mouseup', stop);
+  el.addEventListener('mouseleave', stop);
+}
+bindCrawl(crawlLeftBtn, -1);
+bindCrawl(crawlRightBtn, 1);
+
+for (const pill of weaponPills) {
+  pill.addEventListener('click', () => {
+    selectedWeapon = Number(pill.dataset.w) || 0;
+    weaponPills.forEach((b) => b.classList.toggle('active', b === pill));
+    send({ t: 'weapon', w: selectedWeapon });
+    haptic(12);
+  });
+}
 
 // ==========================  INPUT: POWER SLIDER  ==========================
 let powerActive = false;
@@ -437,23 +565,28 @@ powerTrack.addEventListener('mousedown', onPowerStart);
 window.addEventListener('mousemove', onPowerMove);
 window.addEventListener('mouseup', onPowerEnd);
 
-// Initialize the slider visuals to the default power.
 setPowerFromEvent(powerTrack.getBoundingClientRect().left + powerTrack.getBoundingClientRect().width * power);
 
-// ==========================  INPUT: FIRE  ==========================
+// ==========================  INPUT: FIRE & SHIELD  ==========================
 function doFire(e) {
   if (e) e.preventDefault();
   if (!transportUp()) return;
   send({ t: 'fire' });
-  haptic(45); // punchy haptic
+  haptic(40);
 }
 fireBtn.addEventListener('touchstart', doFire, { passive: false });
 fireBtn.addEventListener('mousedown', doFire);
 
+shieldBtn?.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  if (transportUp()) { send({ t: 'shield' }); haptic(25); }
+}, { passive: false });
+shieldBtn?.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  if (transportUp()) { send({ t: 'shield' }); haptic(25); }
+});
+
 // ==========================  SEND LOOP  ==========================
-// Coalesce aim/power to at most one message per frame — smooth for the Screen,
-// gentle on the transport (P2P channel or WS relay alike). Fire is sent
-// immediately (above), never coalesced.
 function pump() {
   requestAnimationFrame(pump);
   if (!transportUp()) return;
@@ -462,11 +595,8 @@ function pump() {
 }
 requestAnimationFrame(pump);
 
-// ==========================  ZOOM / SCROLL LOCK  ==========================
-// Belt-and-suspenders on top of the viewport meta + CSS touch-action:none.
-document.addEventListener('gesturestart', (e) => e.preventDefault()); // iOS pinch
-document.addEventListener('dblclick', (e) => e.preventDefault());     // double-tap zoom
+document.addEventListener('gesturestart', (e) => e.preventDefault());
+document.addEventListener('dblclick', (e) => e.preventDefault());
 document.addEventListener('touchmove', (e) => {
-  // Allow scrolling only inside a genuinely scrollable element (none here).
   if (e.cancelable) e.preventDefault();
 }, { passive: false });

@@ -96,13 +96,69 @@ describe('Worker HTTP router', () => {
     assert.equal(seenUrl.searchParams.get('role'), 'controller');
   });
 
+  it('returns STUN ICE config on /api/ice', async () => {
+    const res = await worker.fetch(new Request('https://example.com/api/ice'), {});
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(Array.isArray(body.iceServers));
+    assert.ok(body.iceServers.some((s) => String(s.urls).includes('stun:')));
+  });
+
+  it('requires WebSocket upgrade on /api/quickmatch', async () => {
+    const res = await worker.fetch(new Request('https://example.com/api/quickmatch'), {});
+    assert.equal(res.status, 426);
+  });
+
   it('returns 404 when no ASSETS binding matches unknown route', async () => {
     const res = await worker.fetch(new Request('https://example.com/unknown'), {});
     assert.equal(res.status, 404);
   });
 });
 
-describe('RoomDurableObject signaling & relay', () => {
+describe('RoomDurableObject signaling, online mode & quickmatch', () => {
+  it('supports online mode (host=P1, guest=P2, extras=spectator) and bidirectional state relay', () => {
+    const state = createMockDoState();
+    const room = new RoomDurableObject(state, {});
+
+    const host = createMockSocket();
+    room.attachScreen(host, 'ONL2', 'online');
+    assert.deepEqual(host.sent[0], { type: 'room-created', code: 'ONL2', mode: 'online' });
+
+    const guest = createMockSocket();
+    room.attachController(guest);
+    assert.deepEqual(guest.sent[0], { type: 'joined', playerId: 2, role: 'player', mode: 'online' });
+    assert.deepEqual(host.sent[1], { type: 'player-joined', playerId: 2 });
+
+    const spec = createMockSocket();
+    room.attachController(spec);
+    assert.equal(spec.sent[0].type, 'joined');
+    assert.equal(spec.sent[0].role, 'spectator');
+    assert.equal(spec.sent[0].playerId, 0);
+
+    // Bidirectional state relay from host -> guest & spectator
+    room.webSocketMessage(host, JSON.stringify({ type: 'state', data: { st: 1.5 } }));
+    assert.deepEqual(guest.sent[1], { type: 'state', data: { st: 1.5 } });
+    assert.deepEqual(spec.sent[1], { type: 'state', data: { st: 1.5 } });
+  });
+
+  it('pairs two players in quickmatch queue into a shared room code', () => {
+    const state = createMockDoState();
+    const room = new RoomDurableObject(state, {});
+
+    const q1 = createMockSocket();
+    room.attachMatchmaker(q1);
+    assert.deepEqual(q1.sent[0], { type: 'queued' });
+
+    const q2 = createMockSocket();
+    room.attachMatchmaker(q2);
+    assert.equal(q1.sent[1].type, 'matched');
+    assert.equal(q1.sent[1].role, 'host');
+    assert.equal(q2.sent[0].type, 'matched');
+    assert.equal(q2.sent[0].role, 'guest');
+    assert.equal(q1.sent[1].code, q2.sent[0].code);
+    assert.match(q1.sent[1].code, /^[A-Z2-9]{4}$/);
+  });
+
   it('rejects controllers when no screen is hosting the room', () => {
     const state = createMockDoState();
     const room = new RoomDurableObject(state, {});
@@ -168,7 +224,7 @@ describe('RoomDurableObject signaling & relay', () => {
 
 describe('Static frontend pages', () => {
   const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
-  for (const file of ['index.html', 'screen.html', 'controller.html', 'harness.html']) {
+  for (const file of ['index.html', 'screen.html', 'controller.html', 'harness.html', 'play.html']) {
     it(`${file} declares an inline favicon to avoid 404 console errors`, () => {
       const html = fs.readFileSync(path.join(publicDir, file), 'utf8');
       assert.match(html, /<link\s+rel="icon"\s+href="data:image\/svg\+xml/i);

@@ -1,132 +1,74 @@
 # 🛰️ Orbital Artillery — Kepler's Duel
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-34d399)](LICENSE)
-[![WebRTC P2P](https://img.shields.io/badge/WebRTC-Peer--to--Peer%20Gamepad-38bdf8)](public/screen.js)
+[![WebRTC P2P](https://img.shields.io/badge/WebRTC-Peer--to--Peer-38bdf8)](public/screen.js)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20Durable%20Objects-f97316)](worker.js)
 
-A **local-multiplayer, browser-based 2D artillery game**. One shared display (a TV
-or monitor) is the **Screen**; each player's **smartphone** is the gamepad.
-
-<p align="center">
-  <img src="docs/preview.png" alt="Orbital Artillery — WebRTC couch-multiplayer lobby" width="760" />
-</p>
+A **multiplayer & solo 2D orbital physics artillery duel** — play **Online 1v1** with an invite link, auto-pair via **Quick Match**, warm up **Solo vs AI**, share a keyboard, or host a **Couch Party** with phones as smart haptic radar gamepads.
 
 ```mermaid
 flowchart LR
-    P1["Phone 1<br/>Touch Gamepad"] <-->|"WebRTC DataChannel (0 server bandwidth)"| SCR["Shared TV / Monitor<br/>2D Orbital Physics Screen"]
-    P2["Phone 2<br/>Touch Gamepad"] <-->|"WebRTC DataChannel (0 server bandwidth)"| SCR
-    P1 -.->|"Room code SDP handshake"| CF["Cloudflare Worker +<br/>SQLite Durable Object"]
-    P2 -.->|"Room code SDP handshake"| CF
-    SCR -.->|"Room code SDP handshake"| CF
+    P1["Online Host / TV Screen<br/>Authoritative 120Hz Physics"] <-->|"WebRTC DataChannel (or DO WS Relay)"| P2["Online Guest / Phone Gamepad<br/>0ms Local Prediction + Private Radar"]
+    P1 -.->|"Signaling, /api/ice TURN, Fallback Relay"| CF["Cloudflare Worker +<br/>SQLite Durable Object"]
+    P2 -.->|"Signaling, /api/ice TURN, Fallback Relay"| CF
 ```
 
-The battlefield is a **living clockwork solar system**: two craggy, slowly-spinning
-planets ride elliptical orbits around a molten sun, carrying the players' turrets
-with them. Orbital periods are deliberately mismatched (~70s vs ~112s), so the
-duel cycles between *conjunction* (clean firing lanes) and *opposition* (the sun
-in the way — slingshot territory). The sun vaporizes careless shots, but **dive
-inside its graze ring and out again and your shot goes white-hot: a hit scores
-double**. A time-true trajectory preview integrates against the system *as it
-will be*, with ghost outlines showing each planet 1.5s ahead. First to **3 points**
-wins.
+## Gameplay & Mechanics
 
-Built to demonstrate a **WebRTC multi-peer architecture** with a **Cloudflare
-Worker + SQLite Durable Object** doing nothing but the handshake — after that,
-every input flows **peer-to-peer**, so the server carries zero gameplay bandwidth
-and latency is bounded only by the local network.
+- **Living Clockwork Solar Systems (4 Arenas):**
+  - **Kepler's Duel** — Fast elliptical clockwork (`30s / 48s` orbits) around a boiling star.
+  - **Binary Twins** — Twin counter-orbiting stars with a plasma bridge creating figure-8 slingshots.
+  - **Trojan Belt** — Three crescent-lit shepherd moons weaving moving gravitational cover across orbital lanes.
+  - **Event Horizon** — Black hole core with relativistic accretion rings & **`3×` Abyssal Sun-Graze**.
+- **Sun-Graze Bounty & Solar Flares:** Thread a shot inside the dashed corona ring (`grazeR`) and out alive to supercharge it (`2×–3×` damage + white-hot bow shock). Three grazes trigger a **Coronal Solar Flare** — crawl onto the sunlit night-side shadow of your planet for cover!
+- **4 Weapons with Active Mid-Flight 2nd-Tap Abilities:**
+  - `1` **PLASMA** — Fast standard shell (`Ability` / `R`: Retro-Drop brake to pull sharply into orbit).
+  - `2` **CLUSTER** — Tap `FIRE` mid-flight to split into 3 diverging comets.
+  - `3` **SEISMIC** — Heavy shell that physically **carves craters** into the planet terrain LUT (`Float32Array`), or tap `FIRE` mid-flight for an Airburst shockwave.
+  - `4` **ANOMALY** — Tap `FIRE` mid-flight to anchor a temporary **Singularity Gravity Well** that bends all incoming and outgoing arcs.
+- **Planet Crawling & Pulse Parry Shield:** Walk along hills and craters (`A/D` or `< >`) using regenerating fuel, and time your **Pulse Shield** (`E` / `Right-Click`) to deflect incoming fire.
+- **Between-Round Upgrade Draft:** After each round in Duel mode, the round loser drafts **1 of 3 Solar Tech cards** (*Ricochet Core*, *Solar Siphon*, *Twin Salvo*, *Seismic Payload*, *Mirror Parry*, *Overclock Core*, *Magnetic Warhead*, *Thruster Treads*, *Rail Barrel*).
+- **Sunlit Canvas 2D Engine + Procedural Web Audio:** Pre-baked cosmic nebula, dynamic heliocentric day/night terminators aligned to the sun vector, additive plasma bloom ribbons (zero per-frame `shadowBlur`), screen shake, hitstop, slow-mo kill-cam cues, and zero-dependency Web Audio SFX.
 
-```
- ┌─────────────┐   WebSocket    ┌──────────────────────┐   WebSocket   ┌──────────────┐
- │  Screen     │ ─────────────► │  Durable Object      │ ◄──────────── │ Controller 1 │
- │ (desktop)   │   (signaling)  │  (room, code, relay) │  (signaling)  │  (phone)     │
- │             │ ◄───────────── │                      │ ────────────► │              │
- └──────┬──────┘                └──────────────────────┘               └──────┬───────┘
-        │                                                                     │
-        │           RTCDataChannel  (P2P inputs — server is OUT of the path)  │
-        └─────────────────────────────────────────────────────────────────────┘
-                 (a second independent peer + channel exists for Controller 2)
-```
+## Ways to Play
 
-## How to play
-
-1. Open the deployed URL on the shared screen → **"Open the Screen"**. A 4-letter
-   room code (and QR code) appears.
-2. On each phone, open the same site → **"Be a Controller"**, or just scan the QR.
-   Enter the code. You're assigned Player 1 or Player 2.
-3. When both phones connect, the match starts. **Aim** with the dial, set **power**
-   with the slider, tap **FIRE**.
+| Mode | URL | How it works |
+| --- | --- | --- |
+| **Online 1v1 (Invite Link)** | `/play.html?mode=host` | Host warms up vs AI Bot while sharing a link (`/play.html?code=XXXX`). Extra friends join as live Spectators. |
+| **Quick Match** | `/play.html?mode=quickmatch` | `/api/quickmatch` pairs the next two online players into a room while warming up vs AI. |
+| **Solo vs AI Bot** | `/play.html?mode=solo` | Instant 1-player duel against 3 AI difficulty tiers (`Cadet`, `Kepler`, `Nemesis`). |
+| **Couch Party (TV + Phones)** | `/screen.html` + `/controller.html` | Big-screen TV lobby with QR code + smart haptic phone controllers featuring embedded private solar radar, or 1 Phone + 1 Keyboard. |
+| **2P Shared Keyboard** | `/play.html?mode=local2p` | Two players on one keyboard (`WASD + Space` vs `Arrows + Enter`). |
 
 ## Files
 
 | File | Role |
 | --- | --- |
-| `worker.js` | Worker router + `RoomDurableObject` (room creation, player-slot assignment, WebSocket signaling relay). |
-| `public/screen.html` / `screen.js` | Desktop display. Runs **two independent** `RTCPeerConnection`s (one per phone), owns the authoritative game state, and runs the fixed-step gravitational physics + canvas renderer. |
-| `public/controller.html` / `controller.js` | Mobile gamepad. WebRTC *answerer*; streams aim/power/fire over the data channel. Viewport locked against zoom/scroll. |
-| `public/index.html` | Landing page routing desktops → Screen, phones → Controller. |
-| `wrangler.toml` | Worker + Static Assets + Durable Object (SQLite) config. |
-
-## The multi-peer trick
-
-WebRTC is peer-to-peer with no built-in one-to-many. The Screen therefore keeps a
-`Map<playerId, Peer>` — a **separate** `RTCPeerConnection`, `RTCDataChannel`, and
-ICE queue per phone — all multiplexed over one signaling WebSocket. Every
-signaling message is tagged with a player id (`target` outbound, `from` inbound)
-so the Durable Object routes each phone's SDP/ICE to the right connection. The
-Screen is always the offerer and each phone the answerer, so roles are fixed and
-there's no glare to reconcile. See the long comment blocks in `worker.js` and
-`screen.js`.
+| `worker.js` | Cloudflare Worker + `RoomDurableObject`: signaling, `couch`/`online` room modes, spectator slots, bidirectional WebSocket relay fallback, `/api/ice` STUN/TURN endpoint, and `/api/quickmatch` FIFO queue. |
+| `public/screen/physics.js` | Pure deterministic solar system simulation, 4 arena maps, mutators, 4 weapons, crater LUT deformation, gravity wells, and time-true trajectory preview. |
+| `public/screen/state.js` | Pure match rules (`duel` & `classic`), HP/energy/crawl/shield combat, mid-flight abilities, upgrade draft, Bot AI, and Host↔Guest snapshot/event sync. |
+| `public/screen/renderer.js` | Pre-baked Canvas 2D renderer with dynamic heliocentric planet lighting, additive glow sprites, tapered plasma ribbons, and particle system. |
+| `public/shared/audio.js` | Zero-dependency procedural Web Audio synthesizer. |
+| `public/shared/guest-net.js` | Online Guest / Spectator WebRTC answerer + automatic DO WebSocket relay fallback client. |
+| `public/screen/network.js` | Multi-peer WebRTC offerer mesh + bidirectional relay for Couch Screen & Online Host. |
+| `public/play.html` / `play.js` | Unified arena for Online 1v1, Quick Match, Solo vs AI, and Local 2P. |
+| `public/screen.html` / `screen.js` / `screen/ui.js` | Couch Party TV screen + lobby + HUD. |
+| `public/controller.html` / `controller.js` | Smart haptic phone gamepad with embedded private radar, fine-aim nudges, crawl, weapons, shield, and phone draft picker. |
+| `public/index.html` | Mode launcher over a live ambient solar system duel. |
 
 ## Develop
 
 ```bash
 npm install
-npm run dev        # wrangler dev — open the printed URL as the Screen,
-                   # and http://<lan-ip>:8787/controller.html on your phone
+npm test           # runs Node unit tests across physics, state, networking, and worker DO
+npm run dev        # wrangler dev on http://127.0.0.1:8787
 ```
+
+### Optional Cloudflare TURN Credentials
+For direct WebRTC traversal across strict symmetric/cellular NATs (in addition to the automatic Durable Object WebSocket relay fallback), configure Cloudflare Calls TURN secrets in your Worker environment:
+- `CF_TURN_TOKEN_ID`
+- `CF_TURN_API_TOKEN`
 
 ## Deploy
 
-Pushing to `main` triggers `.github/workflows/deploy.yml`, which runs
-`wrangler deploy`. Configure two repo secrets:
-
-- `CLOUDFLARE_API_TOKEN` — token with **Workers Scripts: Edit** (and Account →
-  Workers KV/DO as needed).
-- `CLOUDFLARE_ACCOUNT_ID` — your account id.
-
-Manual deploy: `npm run deploy`.
-
-## Tech notes
-
-- **Determinism**: physics runs on a fixed `1/120s` timestep in a logical
-  `1600×900` world, letterboxed to any monitor, so behavior is resolution-independent.
-- **On-rails solar system**: planets follow closed-form ellipses
-  (`x = Rx·cos(ωt+φ)`) and spin at constant rates — every body position is an
-  analytic function of `simTime`. No N-body integration, no drift, and the
-  trajectory preview can evaluate the system at future times *exactly*.
-- **Lumpy terrain**: each planet's surface is a radial heightfield `r(θ)`
-  (seeded harmonics in a 128-entry LUT). Collision = one broad-phase circle
-  test, one `atan2`, one array lookup. The silhouette is a cached `Path2D`
-  drawn inside a rotated frame, so spin is free at render time.
-- **Gravity**: each projectile is integrated under the summed inverse-square pull
-  of the sun and both (moving) planets, with a softening term. Shots inherit
-  their launch planet's orbital velocity — as does the preview.
-- **Sun-graze bounty**: cross into the dashed ring (`1.35·R☉`) and back out alive
-  and the shot is worth 2 points on a hit; preview dots turn gold from the step
-  a shot would qualify. Entry-gated (a shot must cross *into* the ring in
-  flight), and the ring is sized so no planet surface can ever dip inside it —
-  both asserted at boot.
-- **Reliability**: the input data channel is ordered+reliable — on a LAN,
-  retransmits are negligible and a dropped FIRE would be unacceptable.
-- **No TURN**: only STUN is configured. Relaying would drag a server back into the
-  data path; on the same Wi-Fi, host candidates connect directly.
-- **Relay fallback**: STUN alone can't punch every network (phone on cellular,
-  Wi-Fi AP/client isolation, symmetric NAT). If a controller's data channel
-  hasn't opened ~4 s after joining — or the connection fails outright — it
-  transparently falls back to sending inputs over its signaling WebSocket and
-  the Durable Object forwards them to the screen (`RELAY` shows next to the
-  room code). P2P remains the primary path and wins back automatically if it
-  ever completes. Force it with `controller.html?code=XXXX&relay=1`.
-- **E2E harness**: open `/harness.html` (or `/harness.html?relay=1`) to run the
-  real screen + controller side by side in one tab and drive a scripted
-  join → aim → power → fire pass across the full stack.
+Pushing to `main` triggers `.github/workflows/deploy.yml`, which syntax-checks all JS modules, runs `npm test`, and deploys via `wrangler deploy`. Manual deploy: `npm run deploy`.

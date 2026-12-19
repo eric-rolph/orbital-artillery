@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#020308" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%23070b18'/%3E%3Cellipse cx='16' cy='16' rx='12' ry='7' fill='none' stroke='%237cc4ff' stroke-width='1.5' opacity='.55'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23ffcf5c'/%3E%3Ccircle cx='27' cy='14' r='2.5' fill='%23ff6b6b'/%3E%3C/svg%3E" />
+  <title>Orbital Artillery — Play</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #020308;
+      --glass: rgba(8, 13, 28, 0.72);
+      --border: rgba(160, 195, 255, 0.16);
+      --p1: #ff6b6b;
+      --p2: #4dd0ff;
+      --gold: #ffd166;
+      --mint: #34d399;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: #e8eefc; }
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; touch-action: none; }
+
+    #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+    /* ---- Top HUD Bar ---- */
+    #hud {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 6;
+      display: grid; grid-template-columns: 1fr auto 1fr; align-items: start;
+      padding: max(12px, env(safe-area-inset-top)) 16px 0;
+      pointer-events: none; gap: 12px;
+    }
+    .p-panel {
+      display: flex; flex-direction: column; gap: 6px;
+      background: var(--glass); backdrop-filter: blur(10px);
+      border: 1px solid var(--border); border-radius: 14px;
+      padding: 10px 14px; max-width: 290px; pointer-events: auto;
+    }
+    .p-panel.right { justify-self: end; text-align: right; align-items: flex-end; }
+    .p-row { display: flex; align-items: center; gap: 10px; width: 100%; justify-content: space-between; }
+    .p-name { font-weight: 800; letter-spacing: 0.08em; font-size: 0.85rem; }
+    .p1c { color: var(--p1); } .p2c { color: var(--p2); }
+    .p-score { font-size: 1.55rem; font-weight: 900; line-height: 1; font-variant-numeric: tabular-nums; }
+    .bar-wrap { width: 100%; height: 8px; border-radius: 99px; background: rgba(255,255,255,0.10); overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 99px; transition: width 0.12s ease-out; }
+    .hp-fill { background: linear-gradient(90deg, #34d399, #7ce8ff); }
+    .hp-fill.low { background: linear-gradient(90deg, #ff5a5f, #ffd166); }
+    .en-row { display: flex; gap: 5px; width: 100%; align-items: center; font-size: 0.72rem; opacity: 0.85; }
+    .en-bar { flex: 1; height: 5px; border-radius: 99px; background: rgba(255,255,255,0.10); overflow: hidden; }
+    .en-fill { height: 100%; background: linear-gradient(90deg, #60a5fa, #c084fc); transition: width 0.08s linear; }
+    .cards-mini { display: flex; flex-wrap: wrap; gap: 4px; }
+    .card-chip {
+      font-size: 0.64rem; font-weight: 700; letter-spacing: 0.05em; padding: 2px 6px;
+      border-radius: 6px; background: rgba(255, 209, 102, 0.14); border: 1px solid rgba(255, 209, 102, 0.35); color: var(--gold);
+    }
+
+    /* ---- Center Top Telemetry & Controls ---- */
+    .center-bar {
+      display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: auto;
+    }
+    .pill-row {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center;
+      background: var(--glass); backdrop-filter: blur(10px);
+      border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px;
+      font-size: 0.8rem;
+    }
+    .pill-btn {
+      background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16);
+      color: #e8eefc; border-radius: 999px; padding: 4px 10px; font-size: 0.76rem;
+      font-weight: 700; cursor: pointer; text-decoration: none;
+    }
+    .pill-btn:hover { border-color: #7cc4ff; background: rgba(124,196,255,0.18); }
+    .pill-btn.primary { background: linear-gradient(120deg, #3b82f6, #8b5cf6); border-color: transparent; }
+    .pill-btn.gold { background: rgba(255, 209, 102, 0.16); border-color: rgba(255, 209, 102, 0.45); color: var(--gold); }
+    .badge-tag { font-weight: 800; letter-spacing: 0.12em; color: #9ad0ff; }
+    select.hud-select {
+      background: rgba(10, 16, 34, 0.9); color: #e8eefc; border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 999px; padding: 3px 8px; font-size: 0.74rem; font-weight: 600; outline: none; cursor: pointer;
+    }
+
+    /* ---- Bottom Action Bar (Desktop + Mobile Touch!) ---- */
+    #controls-bar {
+      position: fixed; bottom: max(12px, env(safe-area-inset-bottom)); left: 16px; right: 16px; z-index: 6;
+      display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;
+      pointer-events: none;
+    }
+    .ctrl-group {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      background: var(--glass); backdrop-filter: blur(10px);
+      border: 1px solid var(--border); border-radius: 16px; padding: 8px 10px;
+      pointer-events: auto;
+    }
+    .w-btn {
+      display: flex; flex-direction: column; align-items: center; gap: 1px;
+      padding: 6px 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.04); color: #e8eefc; cursor: pointer; min-width: 62px;
+    }
+    .w-btn.active { border-color: #7cc4ff; background: rgba(124, 196, 255, 0.18); box-shadow: 0 0 14px rgba(124,196,255,0.22); }
+    .w-btn .wn { font-size: 0.72rem; font-weight: 800; letter-spacing: 0.06em; }
+    .w-btn .wc { font-size: 0.65rem; opacity: 0.65; }
+
+    .act-btn {
+      padding: 10px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.07); color: #fff; font-weight: 800; font-size: 0.85rem; cursor: pointer;
+    }
+    .act-btn:active { transform: scale(0.95); }
+    .act-btn.fire {
+      padding: 12px 24px; font-size: 1rem; letter-spacing: 0.1em; border: none;
+      background: radial-gradient(circle at 50% 30%, #ff8a5c, #e0392b);
+      box-shadow: 0 4px 18px rgba(224,57,43,0.45);
+    }
+    .act-btn.shield { border-color: rgba(124, 232, 255, 0.45); color: #7ce8ff; }
+    .act-btn.shield:disabled { opacity: 0.4; }
+    .pwr-slider { width: 100px; accent-color: #7cc4ff; cursor: pointer; }
+    .keys-hint { font-size: 0.72rem; opacity: 0.68; padding: 0 4px; }
+
+    /* ---- Overlays (Draft Cards, Post-Match, Invite Modal, Disconnected) ---- */
+    .overlay {
+      position: fixed; inset: 0; z-index: 15; display: none;
+      align-items: center; justify-content: center; padding: 20px;
+      background: rgba(3, 5, 14, 0.62); backdrop-filter: blur(8px);
+    }
+    .overlay.show { display: flex; }
+    .modal-card {
+      background: rgba(10, 16, 36, 0.92); border: 1px solid rgba(155, 195, 255, 0.25);
+      border-radius: 22px; padding: 26px 28px; max-width: 760px; width: 100%;
+      text-align: center; box-shadow: 0 24px 80px rgba(0,0,0,0.65);
+    }
+    .modal-card h2 { margin: 0 0 8px; font-size: clamp(1.4rem, 3.5vw, 2.2rem); letter-spacing: 0.05em; }
+    .modal-sub { opacity: 0.75; margin: 0 0 20px; font-size: 0.95rem; }
+
+    .draft-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+    .draft-card {
+      display: flex; flex-direction: column; gap: 8px; text-align: left;
+      padding: 16px; border-radius: 16px; cursor: pointer;
+      background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.16);
+      color: inherit; transition: transform 0.14s, border-color 0.14s, background 0.14s;
+    }
+    .draft-card:hover:not(:disabled) { transform: translateY(-4px); border-color: var(--gold); background: rgba(255, 209, 102, 0.10); }
+    .draft-card:disabled { opacity: 0.65; cursor: default; }
+    .draft-badge { font-size: 0.68rem; font-weight: 800; letter-spacing: 0.14em; color: var(--gold); }
+    .draft-title { font-size: 1.05rem; font-weight: 800; }
+    .draft-desc { font-size: 0.82rem; opacity: 0.78; line-height: 1.4; }
+
+    .btn-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin-top: 18px; }
+    #qr-box { background: #fff; padding: 10px; border-radius: 12px; width: 170px; height: 170px; margin: 14px auto; display: flex; align-items: center; justify-content: center; }
+    #qr-box canvas { width: 100%; height: 100%; }
+
+    #banner {
+      position: fixed; inset: 0; z-index: 8; display: none; align-items: center; justify-content: center; pointer-events: none;
+    }
+    #banner.show { display: flex; }
+    #banner .msg {
+      font-size: clamp(2rem, 7vw, 4.6rem); font-weight: 900; text-align: center;
+      text-shadow: 0 4px 40px rgba(0,0,0,0.85); animation: pop 0.35s ease-out;
+    }
+    @keyframes pop { from { transform: scale(0.75); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+
+    @media (max-width: 780px) {
+      .keys-hint { display: none; }
+      .p-panel { padding: 7px 10px; max-width: 155px; }
+      .p-score { font-size: 1.2rem; }
+      .w-btn { min-width: 48px; padding: 5px 6px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <!-- Top HUD -->
+  <div id="hud">
+    <div class="p-panel left">
+      <div class="p-row">
+        <span class="p-name p1c" id="p1-label">PLAYER 1</span>
+        <span class="p-score p1c" id="p1-score">0</span>
+      </div>
+      <div class="bar-wrap"><div class="bar-fill hp-fill" id="p1-hp" style="width:100%"></div></div>
+      <div class="en-row"><span>⚡</span><div class="en-bar"><div class="en-fill" id="p1-en" style="width:100%"></div></div></div>
+      <div class="cards-mini" id="p1-cards"></div>
+    </div>
+
+    <div class="center-bar">
+      <div class="pill-row">
+        <a class="pill-btn" href="/">HOME</a>
+        <span class="badge-tag" id="mode-badge">SOLO</span>
+        <span id="room-pill" style="display:none">ROOM <b id="room-code-txt">····</b></span>
+        <button class="pill-btn primary" id="copy-link-btn" style="display:none">COPY INVITE</button>
+        <button class="pill-btn" id="qr-btn" style="display:none">QR</button>
+        <select class="hud-select" id="map-select" title="Solar System Arena">
+          <option value="kepler">Kepler's Duel</option>
+          <option value="binary">Binary Twins</option>
+          <option value="gauntlet">Trojan Belt</option>
+          <option value="abyss">Event Horizon</option>
+        </select>
+        <select class="hud-select" id="mutator-select" title="Physics Mutator">
+          <option value="none">Standard</option>
+          <option value="overdrive">Hyper Orbits</option>
+          <option value="ricochet">Ricochet Arena</option>
+          <option value="micro-sun">Gravity Lens</option>
+          <option value="heavy-craters">Shattered Worlds</option>
+          <option value="solar-storm">Solar Storm</option>
+        </select>
+        <select class="hud-select" id="bot-diff-select" title="AI Difficulty" style="display:none">
+          <option value="cadet">AI: Cadet</option>
+          <option value="kepler" selected>AI: Kepler</option>
+          <option value="nemesis">AI: Nemesis</option>
+        </select>
+        <button class="pill-btn gold" id="invite-from-solo-btn" style="display:none">INVITE FRIEND</button>
+        <button class="pill-btn" id="mute-btn">SFX ON</button>
+      </div>
+      <div class="pill-row" id="status-pill" style="display:none; font-size:0.74rem; opacity:0.9;">
+        <span id="status-txt">Waiting…</span>
+      </div>
+    </div>
+
+    <div class="p-panel right">
+      <div class="p-row">
+        <span class="p-score p2c" id="p2-score">0</span>
+        <span class="p-name p2c" id="p2-label">AI BOT</span>
+      </div>
+      <div class="bar-wrap"><div class="bar-fill hp-fill" id="p2-hp" style="width:100%"></div></div>
+      <div class="en-row"><div class="en-bar"><div class="en-fill" id="p2-en" style="width:100%"></div></div><span>⚡</span></div>
+      <div class="cards-mini" id="p2-cards"></div>
+    </div>
+  </div>
+
+  <!-- Bottom Tactical Controls -->
+  <div id="controls-bar">
+    <div class="ctrl-group" id="move-group">
+      <button class="act-btn" id="move-left" title="Crawl Left (A)">◀</button>
+      <button class="act-btn" id="move-right" title="Crawl Right (D)">▶</button>
+      <div style="display:flex; flex-direction:column; gap:2px; padding:0 4px;">
+        <span style="font-size:0.65rem; opacity:0.7;">POWER <b id="pwr-readout">52%</b></span>
+        <input class="pwr-slider" id="pwr-slider" type="range" min="0" max="100" value="52" />
+      </div>
+      <span class="keys-hint">Mouse: Aim · Scroll/W/S: Power · A/D: Crawl · Space/Click: Fire · E/R-Click: Shield · Q: Radar</span>
+    </div>
+
+    <div class="ctrl-group" id="weapon-group">
+      <button class="w-btn active" data-w="0"><span class="wn">1 PLASMA</span><span class="wc">1.0⚡</span></button>
+      <button class="w-btn" data-w="1"><span class="wn">2 CLUSTER</span><span class="wc">1.5⚡</span></button>
+      <button class="w-btn" data-w="2"><span class="wn">3 SEISMIC</span><span class="wc">2.0⚡</span></button>
+      <button class="w-btn" data-w="3"><span class="wn">4 ANOMALY</span><span class="wc">2.0⚡</span></button>
+    </div>
+
+    <div class="ctrl-group" id="action-group">
+      <button class="act-btn shield" id="shield-btn">SHIELD</button>
+      <button class="act-btn" id="ping-btn" title="Hold Q for longer radar scan">SCAN</button>
+      <button class="act-btn fire" id="fire-btn">FIRE</button>
+    </div>
+  </div>
+
+  <div id="banner"><div class="msg" id="banner-msg"></div></div>
+
+  <!-- Between-Round Upgrade Draft Modal -->
+  <div class="overlay" id="draft-overlay">
+    <div class="modal-card">
+      <h2 id="draft-title">CHOOSE AN UPGRADE</h2>
+      <p class="modal-sub" id="draft-sub">Round loser drafts 1 Solar Tech card for the rest of the match.</p>
+      <div class="draft-grid" id="draft-grid"></div>
+    </div>
+  </div>
+
+  <!-- Post-Match / Rematch Modal -->
+  <div class="overlay" id="gameover-overlay">
+    <div class="modal-card">
+      <h2 id="winner-title">PLAYER 1 WINS!</h2>
+      <p class="modal-sub" id="winner-sub">Solar supremacy secured.</p>
+      <div class="btn-row">
+        <button class="pill-btn primary" id="rematch-btn" style="padding:12px 26px; font-size:1rem;">PLAY AGAIN</button>
+        <a class="pill-btn" href="/" style="padding:12px 22px; font-size:1rem;">MAIN MENU</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- QR Invite Modal -->
+  <div class="overlay" id="qr-overlay">
+    <div class="modal-card" style="max-width:360px;">
+      <h2>INVITE FRIEND</h2>
+      <p class="modal-sub">Scan on a phone or open the invite link on any device.</p>
+      <div id="qr-box"></div>
+      <div style="font-size:1.5rem; font-weight:900; letter-spacing:0.2em; color:#9ad0ff;" id="qr-code-txt">····</div>
+      <div class="btn-row">
+        <button class="pill-btn primary" id="qr-copy-btn">COPY LINK</button>
+        <button class="pill-btn" id="qr-close-btn">CLOSE</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Disconnect Grace Modal -->
+  <div class="overlay" id="drop-overlay">
+    <div class="modal-card" style="max-width:440px;">
+      <h2 id="drop-title">OPPONENT DISCONNECTED</h2>
+      <p class="modal-sub" id="drop-sub">Waiting for reconnect…</p>
+      <div class="btn-row">
+        <button class="pill-btn primary" id="continue-bot-btn">CONTINUE VS AI BOT</button>
+        <a class="pill-btn" href="/">HOME</a>
+      </div>
+    </div>
+  </div>
+
+  <script src="/vendor/qrcode.min.js"></script>
+  <script type="module" src="/play.js"></script>
+  <!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "dcd55be4ba404eac83191e48e76f4a94"}'></script><!-- End Cloudflare Web Analytics -->
+</body>
+</html>

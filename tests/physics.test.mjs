@@ -17,6 +17,7 @@ import {
   TURRET_HIT_R,
   WORLD_H,
   WORLD_W,
+  carveCrater,
   classifyProjectile,
   computeTrajectoryPreview,
   createProjectile,
@@ -29,6 +30,8 @@ import {
   mulberry32,
   planetPosAt,
   planetVelAt,
+  splitClusterProjectile,
+  sunBodiesAt,
   turretPosAt,
   verifyOrbitClearance,
 } from '../public/screen/physics.js';
@@ -397,5 +400,65 @@ describe('Time-true trajectory preview parity', () => {
 
     const preview = computeTrajectoryPreview(shooter, enemy, state.system, state.simTime);
     assert.equal(preview.endReason, 'planet');
+  });
+});
+
+describe('Arena maps, crater carving, weapons & singularity wells', () => {
+  it('supports binary, gauntlet, and abyss maps while satisfying orbit clearance', () => {
+    for (const mapId of ['kepler', 'binary', 'gauntlet', 'abyss']) {
+      const sys = createSolarSystem(1234, undefined, { mapId });
+      const report = verifyOrbitClearance(sys);
+      assert.equal(report.ok, true, `${mapId} clearance failed: ${report.warnings.join('; ')}`);
+      if (mapId === 'binary') {
+        const suns = sunBodiesAt(sys, 2.5);
+        assert.equal(suns.length, 2);
+      }
+      if (mapId === 'gauntlet') {
+        assert.equal(sys.moons.length, 3);
+      }
+      if (mapId === 'abyss') {
+        assert.equal(sys.isBlackHole, true);
+        assert.equal(sys.grazeMult, 3);
+      }
+    }
+  });
+
+  it('carveCrater deforms terrain LUT, flags dirtyTexture, and clamps minimum depth', () => {
+    const sys = createSolarSystem(42);
+    const pl = sys.planets[0];
+    pl.dirtyTexture = false;
+    const before = lutRadius(pl, 0);
+    carveCrater(pl, 0, 32, 18);
+    const after = lutRadius(pl, 0);
+    assert.ok(after < before, `expected crater dip (${after} < ${before})`);
+    assert.equal(pl.dirtyTexture, true);
+
+    // Massive repeated craters cannot shrink below minimum core floor
+    for (let k = 0; k < 20; k++) carveCrater(pl, 0, 36, 50);
+    assert.ok(lutRadius(pl, 0) >= pl.baseR * 0.55);
+  });
+
+  it('splitClusterProjectile creates 3 diverging children preserving boosted status', () => {
+    const sys = createSolarSystem(7);
+    const parent = {
+      x: 500, y: 400, vx: 300, vy: 0, owner: 1, weapon: 1, age: 0.6,
+      life: 10, inGraze: false, enteredGraze: true, boosted: true, bouncesLeft: 1,
+    };
+    let seq = 100;
+    const children = splitClusterProjectile(parent, () => seq++);
+    assert.equal(children.length, 3);
+    for (const c of children) {
+      assert.equal(c.boosted, true);
+      assert.equal(c.splitDone, true);
+      assert.equal(c.isChild, true);
+      assert.equal(c.bouncesLeft, 1);
+    }
+  });
+
+  it('gravityAt includes temporary Singularity wells', () => {
+    const sys = createSolarSystem(5);
+    const gBase = gravityAt(sys, 1100, 300, 0, []);
+    const gWell = gravityAt(sys, 1100, 300, 0, [{ x: 1100, y: 200, gm: 2900000 }]);
+    assert.ok(gWell.ay < gBase.ay, 'expected upward pull toward well at y=200');
   });
 });
