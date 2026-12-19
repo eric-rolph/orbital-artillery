@@ -6,8 +6,8 @@
  *   • Deterministic seeded terrain heightfields (128-entry radial LUT).
  *   • Closed-form heliocentric elliptical orbits and planet spin.
  *   • Inverse-square gravitational field with core softening.
- *   • Fixed-step semi-implicit Euler projectile integration, entry-gated
- *     sun-graze bounty tracking, collision classification, and time-true
+ *   • Fixed-step 2nd-order Velocity Verlet projectile integration, entry-gated
+ *     sun-graze bounty tracking, swept collision classification, and time-true
  *     trajectory preview with exact parity to live simulation.
  * ========================================================================== */
 
@@ -110,11 +110,15 @@ export function makeTerrain(rng, baseR, roughness = TERRAIN_ROUGHNESS) {
   return { lut, maxR };
 }
 
-/** Surface radius at a LOCAL (unrotated) angle. */
+/** Surface radius at a LOCAL (unrotated) angle via linear LUT interpolation. */
 export function lutRadius(pl, localAngle) {
-  let idx = Math.round((localAngle / (Math.PI * 2)) * LUT_N) % LUT_N;
-  if (idx < 0) idx += LUT_N;
-  return pl.lut[idx];
+  const n = pl.lut.length;
+  const tau = Math.PI * 2;
+  const u = ((((localAngle / tau) % 1) + 1) % 1) * n;
+  const i0 = Math.floor(u) % n;
+  const i1 = (i0 + 1) % n;
+  const frac = u - Math.floor(u);
+  return pl.lut[i0] + (pl.lut[i1] - pl.lut[i0]) * frac;
 }
 
 /** Create the central sun body (gm is populated by createSolarSystem). */
@@ -248,44 +252,202 @@ export function verifyOrbitClearance(system) {
 /**
  * Gravitational acceleration at (x, y) at time t from the sun + all planets.
  * Shared identically by live simulation and the time-true trajectory preview.
+ * Uses exact 1/r^2 Keplerian gravity outside physical body radii and applies
+ * core softening only inside body radii (r < body.r).
  */
 export function gravityAt(system, x, y, t) {
   const { sun, planets } = system;
-  let dx = sun.x - x;
-  let dy = sun.y - y;
-  let r2 = dx * dx + dy * dy + SOFTENING * SOFTENING;
-  let invR = 1 / Math.sqrt(r2);
-  let a = sun.gm / r2;
-  let ax = a * dx * invR;
-  let ay = a * dy * invR;
+  let ax = 0;
+  let ay = 0;
+
+  {
+    const dx = sun.x - x;
+    const dy = sun.y - y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > 0) {
+      const br = sun.r ?? 0;
+      const r2 = d2 < br * br ? d2 + SOFTENING * SOFTENING : d2;
+      const invR = 1 / Math.sqrt(r2);
+      const a = sun.gm / r2;
+      ax += a * dx * invR;
+      ay += a * dy * invR;
+    }
+  }
 
   for (const p of planets) {
     const c = planetPosAt(p, t, sun);
-    dx = c.x - x;
-    dy = c.y - y;
-    r2 = dx * dx + dy * dy + SOFTENING * SOFTENING;
-    invR = 1 / Math.sqrt(r2);
-    a = p.gm / r2;
-    ax += a * dx * invR;
-    ay += a * dy * invR;
+    const dx = c.x - x;
+    const dy = c.y - y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > 0) {
+      const br = p.r ?? p.baseR ?? 0;
+      const r2 = d2 < br * br ? d2 + SOFTENING * SOFTENING : d2;
+      const invR = 1 / Math.sqrt(r2);
+      const a = p.gm / r2;
+      ax += a * dx * invR;
+      ay += a * dy * invR;
+    }
   }
   return { ax, ay };
 }
 
-/** Create a newly fired projectile inheriting its planet's orbital velocity. */
-export function createProjectile(turret, system, simTime) {
-  const { sun, grazeR } = system;
+/** Squared minimum distance from point (cx, cy) to segment [(x0, y0), (x1, y1)]. */
+export function segmentDistSq(x0, y0, x1, y1, cx, cy) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) {
+    const fx = x0 - cx;
+    const fy = y0 - cy;
+    return fx * fx + fy * fy;
+  }
+  let s = ((cx - x0) * dx + (cy - y0) * dy) / len2;
+  if (s < 0) s = 0;
+  else if (s > 1) s = 1;
+  const px = x0 + dx * s - cx;
+  const py = y0 + dy * s - cy;
+  return px * px + py * py;
+}
+
+/** Does segment [(x0, y0), (x1, y1)] intersect closed circle (cx, cy, r)? */
+export function segmentIntersectsCircle(x0, y0, x1, y1, cx, cy, r) {
+  return segmentDistSq(x0, y0, x1, y1, cx, cy) <= r * r;
+}
+
+/** Does segment [(x0, y0), (x1, y1)] intersect planet pl's padded terrain at time t? */
+export function segmentHitsPlanet(pl, x0, y0, x1, y1, t, pad, sun) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return hitsPlanet(pl, x1, y1, t, pad, sun);
+
+  const c = planetPosAt(pl, t, sun);
+  const broad = pl.maxR + pad;
+  const fx = x0 - c.x;
+  const fy = y0 - c.y;
+  const b = fx * dx + fy * dy;
+  const cc = fx * fx + fy * fy - broad * broad;
+  const disc = b * b - len2 * cc;
+  if (disc < 0) return false;
+
+  const sqrtDisc = Math.sqrt(disc);
+  const s0 = Math.max(0, (-b - sqrtDisc) / len2);
+  const s1 = Math.min(1, (-b + sqrtDisc) / len2);
+  if (s1 < s0) return false;
+
+  const subLen = (s1 - s0) * Math.sqrt(len2);
+  const steps = Math.max(1, Math.ceil(subLen));
+  for (let k = 0; k <= steps; k++) {
+    const s = k === steps ? s1 : s0 + ((s1 - s0) * k) / steps;
+    const px = s === 1 ? x1 : x0 + dx * s;
+    const py = s === 1 ? y1 : y0 + dy * s;
+    if (hitsPlanet(pl, px, py, t, pad, sun)) return true;
+  }
+  return false;
+}
+
+/**
+ * Check whether the barrel segment (turret, spawn] clips any planet terrain at
+ * time t (testing the interior with pad=0 so the surface-anchored turret base
+ * does not self-collide, and the spawn point with PROJ_R). Returns hit {x, y} or null.
+ */
+export function barrelHitsPlanet(turret, sx, sy, system, t) {
+  const { sun, planets } = system;
+  const tx = turret.x;
+  const ty = turret.y;
+  const dx = sx - tx;
+  const dy = sy - ty;
+  const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy)));
+
+  for (const pl of planets) {
+    const c = planetPosAt(pl, t, sun);
+    if (!segmentIntersectsCircle(tx, ty, sx, sy, c.x, c.y, pl.maxR + PROJ_R)) continue;
+
+    if (pl === turret.planet || hitsPlanet(pl, tx, ty, t, PROJ_R, sun)) {
+      for (let k = 1; k <= steps; k++) {
+        const s = k / steps;
+        const px = k === steps ? sx : tx + dx * s;
+        const py = k === steps ? sy : ty + dy * s;
+        if (hitsPlanet(pl, px, py, t, 0, sun)) return { x: px, y: py };
+      }
+      if (hitsPlanet(pl, sx, sy, t, PROJ_R, sun)) return { x: sx, y: sy };
+    } else {
+      for (let k = 0; k <= steps; k++) {
+        const s = k / steps;
+        const px = k === steps ? sx : tx + dx * s;
+        const py = k === steps ? sy : ty + dy * s;
+        if (hitsPlanet(pl, px, py, t, PROJ_R, sun)) return { x: px, y: py };
+      }
+    }
+  }
+  return null;
+}
+
+function computeLaunchState(turret, system, simTime) {
+  const { sun } = system;
   const dir = turret.aim;
   const speed = MIN_SPEED + turret.power * (MAX_SPEED - MIN_SPEED);
   const sx = turret.x + Math.cos(dir) * BARREL_LEN;
   const sy = turret.y + Math.sin(dir) * BARREL_LEN;
   const pv = planetVelAt(turret.planet, simTime);
-  const vx = Math.cos(dir) * speed + pv.vx;
-  const vy = Math.sin(dir) * speed + pv.vy;
+  const pc = planetPosAt(turret.planet, simTime, sun);
+  const spin = turret.planet.spin || 0;
+  const rx = turret.x - pc.x;
+  const ry = turret.y - pc.y;
+  const vx = Math.cos(dir) * speed + pv.vx - spin * ry;
+  const vy = Math.sin(dir) * speed + pv.vy + spin * rx;
+  return { x: sx, y: sy, vx, vy };
+}
+
+function verletStepAndGraze(state, system, dt, t0, t1) {
+  const { sun, grazeR } = system;
+  const x0 = state.x;
+  const y0 = state.y;
+
+  const g0 = gravityAt(system, x0, y0, t0);
+  const halfDt2 = 0.5 * dt * dt;
+  const x1 = x0 + state.vx * dt + g0.ax * halfDt2;
+  const y1 = y0 + state.vy * dt + g0.ay * halfDt2;
+  const g1 = gravityAt(system, x1, y1, t1);
+
+  state.vx += 0.5 * (g0.ax + g1.ax) * dt;
+  state.vy += 0.5 * (g0.ay + g1.ay) * dt;
+  state.x = x1;
+  state.y = y1;
+
+  // Swept entry-gated sun-graze bounty.
+  const dx1 = x1 - sun.x;
+  const dy1 = y1 - sun.y;
+  const insideEnd = dx1 * dx1 + dy1 * dy1 < grazeR * grazeR;
+  if (!state.inGraze) {
+    if (insideEnd) {
+      state.enteredGraze = true;
+    } else if (segmentDistSq(x0, y0, x1, y1, sun.x, sun.y) < grazeR * grazeR) {
+      state.enteredGraze = true;
+      state.boosted = true;
+    }
+  } else if (!insideEnd && state.enteredGraze) {
+    state.boosted = true;
+  }
+  state.inGraze = insideEnd;
+
+  return { x0, y0 };
+}
+
+/**
+ * Create a newly fired projectile inheriting its planet's orbital velocity
+ * and rotational surface velocity (ω_spin × r).
+ */
+export function createProjectile(turret, system, simTime) {
+  const { sun, grazeR } = system;
+  const { x: sx, y: sy, vx, vy } = computeLaunchState(turret, system, simTime);
+  const spawnClipped = barrelHitsPlanet(turret, sx, sy, system, simTime) !== null;
 
   return {
     x: sx,
     y: sy,
+    prevX: sx,
+    prevY: sy,
     vx,
     vy,
     owner: turret.id,
@@ -296,69 +458,72 @@ export function createProjectile(turret, system, simTime) {
     inGraze: (sx - sun.x) ** 2 + (sy - sun.y) ** 2 < grazeR * grazeR,
     enteredGraze: false,
     boosted: false,
+    spawnClipped,
     trail: [],
   };
 }
 
-/** Advance a single projectile by one fixed timestep dt at simulation time t. */
+/** Advance a single projectile by one fixed timestep dt ending at simulation time t. */
 export function integrateProjectile(p, system, dt, t) {
-  const { sun, grazeR } = system;
-  const g = gravityAt(system, p.x, p.y, t);
-  p.vx += g.ax * dt;
-  p.vy += g.ay * dt;
-  p.x += p.vx * dt;
-  p.y += p.vy * dt;
+  const { x0, y0 } = verletStepAndGraze(p, system, dt, t - dt, t);
+  p.prevX = x0;
+  p.prevY = y0;
   p.life -= dt;
-
-  // Sun-graze bounty (entry-gated).
-  const dxs = p.x - sun.x;
-  const dys = p.y - sun.y;
-  const insideGraze = dxs * dxs + dys * dys < grazeR * grazeR;
-  if (!p.inGraze && insideGraze) p.enteredGraze = true;
-  if (p.inGraze && !insideGraze && p.enteredGraze) p.boosted = true;
-  p.inGraze = insideGraze;
 
   p.trail.push({ x: p.x, y: p.y });
   if (p.trail.length > TRAIL_MAX) p.trail.shift();
 }
 
-/** Returns 'alive' or an outcome object describing why the projectile ended. */
+/**
+ * Returns 'alive' or an outcome object describing why the projectile ended.
+ * Uses consistent collision priority: turret -> planet -> sun -> oob.
+ */
 export function classifyProjectile(p, system, turrets, t) {
   const { sun, planets } = system;
   if (p.life <= 0) return { reason: 'fizzle' };
-  if (
-    p.x < -OOB_MARGIN ||
-    p.x > WORLD_W + OOB_MARGIN ||
-    p.y < -OOB_MARGIN ||
-    p.y > WORLD_H + OOB_MARGIN
-  ) {
-    return { reason: 'oob' };
-  }
-  {
-    const dx = sun.x - p.x;
-    const dy = sun.y - p.y;
-    if (dx * dx + dy * dy <= (sun.r + PROJ_R) * (sun.r + PROJ_R)) {
-      return { reason: 'sun' };
-    }
-  }
-  for (const pl of planets) {
-    if (hitsPlanet(pl, p.x, p.y, t, PROJ_R, sun)) return { reason: 'planet' };
-  }
+
+  const x0 = p.prevX ?? p.x;
+  const y0 = p.prevY ?? p.y;
+  const x1 = p.x;
+  const y1 = p.y;
+
+  // 1. Turret (enemy only)
   for (const turret of turrets) {
     if (turret.id === p.owner) continue;
-    const dx = turret.x - p.x;
-    const dy = turret.y - p.y;
-    if (dx * dx + dy * dy <= (TURRET_HIT_R + PROJ_R) * (TURRET_HIT_R + PROJ_R)) {
+    if (segmentIntersectsCircle(x0, y0, x1, y1, turret.x, turret.y, TURRET_HIT_R + PROJ_R)) {
       return { reason: 'turret', hitTurret: turret };
     }
   }
+
+  // 2. Planet terrain
+  if (p.spawnClipped) return { reason: 'planet' };
+  for (const pl of planets) {
+    if (segmentHitsPlanet(pl, x0, y0, x1, y1, t, PROJ_R, sun)) return { reason: 'planet' };
+  }
+
+  // 3. Sun
+  if (segmentIntersectsCircle(x0, y0, x1, y1, sun.x, sun.y, sun.r + PROJ_R)) {
+    return { reason: 'sun' };
+  }
+
+  // 4. Out of bounds
+  if (
+    x1 < -OOB_MARGIN ||
+    x1 > WORLD_W + OOB_MARGIN ||
+    y1 < -OOB_MARGIN ||
+    y1 > WORLD_H + OOB_MARGIN
+  ) {
+    return { reason: 'oob' };
+  }
+
   return 'alive';
 }
 
 /**
  * TIME-TRUE trajectory preview: integrates a ghost shot against the system as
  * it WILL be at (simTime + k·DT), with exact parity to the live integrator,
- * collision padding, entry-gated graze bookkeeping, and OOB margins.
+ * collision priority (turret / planet / sun / oob), swept collision checks,
+ * entry-gated graze bookkeeping, and OOB margins.
  */
 export function computeTrajectoryPreview(
   turret,
@@ -369,60 +534,72 @@ export function computeTrajectoryPreview(
   stride = PREVIEW_STRIDE,
 ) {
   const { sun, planets, grazeR } = system;
-  const dir = turret.aim;
-  const speed = MIN_SPEED + turret.power * (MAX_SPEED - MIN_SPEED);
-  const pv = planetVelAt(turret.planet, simTime);
-  let x = turret.x + Math.cos(dir) * BARREL_LEN;
-  let y = turret.y + Math.sin(dir) * BARREL_LEN;
-  let vx = Math.cos(dir) * speed + pv.vx;
-  let vy = Math.sin(dir) * speed + pv.vy;
+  const launch = computeLaunchState(turret, system, simTime);
+  const enemyPosAt = (t) => (
+    enemy.planet && Number.isFinite(enemy.anchorAngle)
+      ? turretPosAt(enemy, t, sun)
+      : enemy
+  );
 
-  let inGraze = (x - sun.x) ** 2 + (y - sun.y) ** 2 < grazeR * grazeR;
-  let enteredGraze = false;
-  let boosted = false;
+  if (enemy) {
+    const ep0 = enemyPosAt(simTime);
+    if (segmentIntersectsCircle(turret.x, turret.y, launch.x, launch.y, ep0.x, ep0.y, TURRET_HIT_R + PROJ_R)) {
+      return {
+        points: [],
+        endReason: 'turret',
+        stepsSimulated: 0,
+        finalPos: { x: launch.x, y: launch.y },
+        boosted: false,
+      };
+    }
+  }
+
+  const barrelHit = barrelHitsPlanet(turret, launch.x, launch.y, system, simTime);
+  if (barrelHit) {
+    return {
+      points: [],
+      endReason: 'planet',
+      stepsSimulated: 0,
+      finalPos: barrelHit,
+      boosted: false,
+    };
+  }
+
+  const sim = {
+    x: launch.x,
+    y: launch.y,
+    vx: launch.vx,
+    vy: launch.vy,
+    inGraze: (launch.x - sun.x) ** 2 + (launch.y - sun.y) ** 2 < grazeR * grazeR,
+    enteredGraze: false,
+    boosted: false,
+  };
+
   let endReason = 'max-steps';
   let stepsSimulated = 0;
   const points = [];
 
   for (let i = 0; i < steps; i++) {
-    const tf = simTime + (i + 1) * DT;
-    const g = gravityAt(system, x, y, tf);
-    vx += g.ax * DT;
-    vy += g.ay * DT;
-    x += vx * DT;
-    y += vy * DT;
+    const t0 = simTime + i * DT;
+    const t1 = simTime + (i + 1) * DT;
+    const { x0, y0 } = verletStepAndGraze(sim, system, DT, t0, t1);
+    const x1 = sim.x;
+    const y1 = sim.y;
     stepsSimulated = i + 1;
 
-    // Dies in the sun?
-    const dxs = x - sun.x;
-    const dys = y - sun.y;
-    const ds2 = dxs * dxs + dys * dys;
-    if (ds2 <= (sun.r + PROJ_R) * (sun.r + PROJ_R)) {
-      endReason = 'sun';
-      break;
-    }
-
-    // Entry-gated graze bookkeeping.
-    const ig = ds2 < grazeR * grazeR;
-    if (!inGraze && ig) enteredGraze = true;
-    if (inGraze && !ig && enteredGraze) boosted = true;
-    inGraze = ig;
-
-    // Ends on enemy turret at its future position.
+    // 1. Enemy turret at its future position.
     if (enemy) {
-      const ep = turretPosAt(enemy, tf, sun);
-      const ex = ep.x - x;
-      const ey = ep.y - y;
-      if (ex * ex + ey * ey <= (TURRET_HIT_R + PROJ_R) * (TURRET_HIT_R + PROJ_R)) {
+      const ep = enemyPosAt(t1);
+      if (segmentIntersectsCircle(x0, y0, x1, y1, ep.x, ep.y, TURRET_HIT_R + PROJ_R)) {
         endReason = 'turret';
         break;
       }
     }
 
-    // Stop at terrain where planets will be at tf.
+    // 2. Planet terrain where planets will be at t1.
     let blocked = false;
     for (const pl of planets) {
-      if (hitsPlanet(pl, x, y, tf, PROJ_R, sun)) {
+      if (segmentHitsPlanet(pl, x0, y0, x1, y1, t1, PROJ_R, sun)) {
         blocked = true;
         break;
       }
@@ -431,13 +608,21 @@ export function computeTrajectoryPreview(
       endReason = 'planet';
       break;
     }
-    if (x < -OOB_MARGIN || x > WORLD_W + OOB_MARGIN || y < -OOB_MARGIN || y > WORLD_H + OOB_MARGIN) {
+
+    // 3. Sun.
+    if (segmentIntersectsCircle(x0, y0, x1, y1, sun.x, sun.y, sun.r + PROJ_R)) {
+      endReason = 'sun';
+      break;
+    }
+
+    // 4. Out of bounds.
+    if (x1 < -OOB_MARGIN || x1 > WORLD_W + OOB_MARGIN || y1 < -OOB_MARGIN || y1 > WORLD_H + OOB_MARGIN) {
       endReason = 'oob';
       break;
     }
 
     if (i % stride === 0) {
-      points.push({ step: i, x, y, boosted });
+      points.push({ step: i, x: x1, y: y1, boosted: sim.boosted });
     }
   }
 
@@ -445,7 +630,7 @@ export function computeTrajectoryPreview(
     points,
     endReason,
     stepsSimulated,
-    finalPos: { x, y },
-    boosted,
+    finalPos: { x: sim.x, y: sim.y },
+    boosted: sim.boosted,
   };
 }
