@@ -19,6 +19,7 @@ export const RTC_CONFIG = {
 };
 
 export const RECONNECT_DELAY_MS = 1500;
+export const ROOM_CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
 
 /** Pure helper translating transport flags into lobby slot state + label. */
 export function getPlayerSlotState(ready, relay, hasPeer) {
@@ -46,6 +47,7 @@ export function createScreenNetwork(callbacks = {}, deps = {}) {
   const relayPlayers = new Set();
   let signalSocket = null;
   let roomCode = '';
+  let hostToken = '';
 
   function isPlayerReady(id) {
     return !!peers.get(id)?.ready || relayPlayers.has(id);
@@ -70,7 +72,9 @@ export function createScreenNetwork(callbacks = {}, deps = {}) {
   function sendSignal(playerId, data) {
     const openState = WebSocketCtor.OPEN ?? 1;
     if (signalSocket && signalSocket.readyState === openState) {
-      signalSocket.send(JSON.stringify({ type: 'signal', target: playerId, data }));
+      try {
+        signalSocket.send(JSON.stringify({ type: 'signal', target: playerId, data }));
+      } catch {}
     }
   }
 
@@ -107,6 +111,7 @@ export function createScreenNetwork(callbacks = {}, deps = {}) {
       if (!peer || peer.dc !== dc) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
       callbacks.onControllerInput?.(playerId, msg);
     });
   }
@@ -200,10 +205,16 @@ export function createScreenNetwork(callbacks = {}, deps = {}) {
   function handleSignalingMessage(raw) {
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
 
     switch (msg.type) {
       case 'room-created':
         roomCode = msg.code;
+        if (typeof msg.hostToken === 'string') hostToken = msg.hostToken;
+        try {
+          storage?.setItem?.('oa-room', roomCode);
+          if (hostToken) storage?.setItem?.('oa-token', hostToken);
+        } catch {}
         callbacks.onRoomReady?.(msg.code);
         break;
       case 'player-joined':
@@ -239,9 +250,16 @@ export function createScreenNetwork(callbacks = {}, deps = {}) {
   function connect() {
     const proto = loc.protocol === 'https:' ? 'wss' : 'ws';
     let stored = '';
-    try { stored = storage?.getItem?.('oa-room') || ''; } catch {}
+    let storedToken = '';
+    try {
+      stored = storage?.getItem?.('oa-room') || '';
+      storedToken = storage?.getItem?.('oa-token') || '';
+    } catch {}
     const prev = roomCode || stored;
-    const resume = /^[A-Z2-9]{4}$/.test(prev) ? `?code=${prev}` : '';
+    const prevToken = hostToken || storedToken;
+    const resume = ROOM_CODE_RE.test(prev) && prevToken
+      ? `?code=${prev}&token=${encodeURIComponent(prevToken)}`
+      : '';
     signalSocket = new WebSocketCtor(`${proto}://${loc.host}/api/screen${resume}`);
 
     signalSocket.addEventListener('message', (ev) => {
@@ -250,9 +268,14 @@ export function createScreenNetwork(callbacks = {}, deps = {}) {
 
     signalSocket.addEventListener('close', (ev) => {
       // 4010 = another screen took over this room; abandon it to avoid ping-pong.
-      if (ev.code === 4010) {
+      // 4003 = unauthorized / stale host token; drop stored room+token so reconnect mints fresh.
+      if (ev.code === 4010 || ev.code === 4003) {
         roomCode = '';
-        try { storage?.removeItem?.('oa-room'); } catch {}
+        hostToken = '';
+        try {
+          storage?.removeItem?.('oa-room');
+          storage?.removeItem?.('oa-token');
+        } catch {}
         const tornDown = new Set(peers.keys());
         for (const id of [...peers.keys()]) {
           teardownPeer(id);
@@ -282,6 +305,7 @@ export function createScreenNetwork(callbacks = {}, deps = {}) {
     hasPeer,
     getSlotState,
     getRoomCode: () => roomCode,
+    getHostToken: () => hostToken,
     peers,
     relayPlayers,
   };

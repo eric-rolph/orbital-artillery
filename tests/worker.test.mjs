@@ -3,16 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import worker, { RoomDurableObject } from '../worker.js';
+import worker, { ROOM_CODE_RE, RoomDurableObject } from '../worker.js';
 
-function createMockSocket() {
+function createMockSocket({ throwOnSend = false } = {}) {
   const sent = [];
   let attachment = null;
   let closed = null;
   return {
     sent,
     get closed() { return closed; },
-    send(msg) { sent.push(JSON.parse(msg)); },
+    send(msg) {
+      if (throwOnSend) throw new Error('socket send failed');
+      sent.push(JSON.parse(msg));
+    },
     close(code, reason) { closed = { code, reason }; },
     serializeAttachment(obj) { attachment = obj; },
     deserializeAttachment() { return attachment; },
@@ -59,8 +62,8 @@ describe('Worker HTTP router', () => {
     assert.equal(joinRes.status, 426);
   });
 
-  it('rejects invalid room codes on /api/join with 400', async () => {
-    const badCodes = ['', 'ABC', 'ABCDE', 'AB01', 'ab!@'];
+  it('rejects invalid room codes (including I, O, 0, 1) on /api/join with 400', async () => {
+    const badCodes = ['', 'ABC', 'ABCDE', 'AB01', 'ABIO', 'AOBC', 'ab!@'];
     for (const code of badCodes) {
       const req = new Request(`https://example.com/api/join?code=${encodeURIComponent(code)}`, {
         headers: { Upgrade: 'websocket' },
@@ -68,6 +71,49 @@ describe('Worker HTTP router', () => {
       const res = await worker.fetch(req, {});
       assert.equal(res.status, 400, `expected 400 for code "${code}"`);
     }
+    assert.equal(ROOM_CODE_RE.test('HY7R'), true);
+    assert.equal(ROOM_CODE_RE.test('ABIO'), false);
+    assert.equal(ROOM_CODE_RE.test('AB01'), false);
+  });
+
+  it('requires host token to target a specific room code on /api/screen', async () => {
+    let seenCode = null;
+    let seenToken = null;
+    const env = {
+      ROOMS: {
+        idFromName(code) { seenCode = code; return `id:${code}`; },
+        get() {
+          return {
+            async fetch(req) {
+              const u = new URL(req.url);
+              seenToken = u.searchParams.get('token');
+              return new Response('forwarded', { status: 200 });
+            },
+          };
+        },
+      },
+    };
+
+    // Without token, requested code HY7R is NOT targeted — a fresh code is minted.
+    await worker.fetch(new Request('https://example.com/api/screen?code=HY7R', {
+      headers: { Upgrade: 'websocket' },
+    }), env);
+    assert.equal(ROOM_CODE_RE.test(seenCode), true);
+    assert.equal(seenToken, null);
+
+    // With token + valid code, requested code and token are forwarded.
+    await worker.fetch(new Request('https://example.com/api/screen?code=hy7r&token=secret-tok', {
+      headers: { Upgrade: 'websocket' },
+    }), env);
+    assert.equal(seenCode, 'HY7R');
+    assert.equal(seenToken, 'secret-tok');
+
+    // Codes with I/O/0/1 are rejected even with a token; fresh code minted instead.
+    await worker.fetch(new Request('https://example.com/api/screen?code=ABIO&token=secret-tok', {
+      headers: { Upgrade: 'websocket' },
+    }), env);
+    assert.notEqual(seenCode, 'ABIO');
+    assert.equal(ROOM_CODE_RE.test(seenCode), true);
   });
 
   it('forwards valid /api/join upgrade to matching Durable Object room', async () => {
@@ -121,7 +167,10 @@ describe('RoomDurableObject signaling & relay', () => {
 
     const screen = createMockSocket();
     room.attachScreen(screen, 'HY7R');
-    assert.deepEqual(screen.sent[0], { type: 'room-created', code: 'HY7R' });
+    assert.equal(screen.sent[0].type, 'room-created');
+    assert.equal(screen.sent[0].code, 'HY7R');
+    assert.match(screen.sent[0].hostToken, /^[0-9a-f]{32}$/);
+    assert.equal(screen.deserializeAttachment().hostToken, screen.sent[0].hostToken);
 
     const p1 = createMockSocket();
     room.attachController(p1);
@@ -152,8 +201,9 @@ describe('RoomDurableObject signaling & relay', () => {
     room.webSocketMessage(p2, JSON.stringify({ type: 'input', data: { t: 'fire' } }));
     assert.deepEqual(screen.sent[4], { type: 'input', from: 2, data: { t: 'fire' } });
 
-    // Malformed JSON is ignored safely
+    // Malformed or primitive JSON is ignored safely
     assert.doesNotThrow(() => room.webSocketMessage(p1, 'not-json{'));
+    assert.doesNotThrow(() => room.webSocketMessage(p1, 'null'));
 
     // Player disconnect notifies screen; screen disconnect notifies remaining players
     state.removeClosed(p1);
@@ -163,6 +213,56 @@ describe('RoomDurableObject signaling & relay', () => {
     state.removeClosed(screen);
     room.webSocketClose(screen);
     assert.deepEqual(p2.sent[2], { type: 'screen-disconnected' });
+  });
+
+  it('requires matching hostToken before replacing active screen (4010) and guards send failures', () => {
+    const state = createMockDoState();
+    const room = new RoomDurableObject(state, {});
+
+    const s1 = createMockSocket();
+    room.attachScreen(s1, 'HY7R');
+    const hostToken = s1.sent[0].hostToken;
+
+    const p1 = createMockSocket();
+    room.attachController(p1);
+
+    // Unauthenticated takeover attempt (missing or wrong token) is rejected and does NOT close s1
+    const bad1 = createMockSocket();
+    room.attachScreen(bad1, 'HY7R');
+    assert.equal(bad1.sent[0].type, 'error');
+    assert.equal(bad1.sent[0].reason, 'unauthorized');
+    assert.equal(bad1.closed.code, 4003);
+    assert.equal(s1.closed, null);
+
+    const bad2 = createMockSocket();
+    room.attachScreen(bad2, 'HY7R', 'wrong-token');
+    assert.equal(bad2.closed.code, 4003);
+    assert.equal(s1.closed, null);
+
+    // Matching token replaces s1 with 4010 and replays connected controller
+    const s2 = createMockSocket();
+    room.attachScreen(s2, 'HY7R', hostToken);
+    assert.deepEqual(s1.closed, { code: 4010, reason: 'replaced' });
+    assert.deepEqual(s2.sent[0], { type: 'room-created', code: 'HY7R', hostToken });
+    assert.deepEqual(s2.sent[1], { type: 'player-joined', playerId: 1 });
+
+    // Send failure on dead/broken socket does not throw in webSocketMessage
+    const throwingTarget = createMockSocket({ throwOnSend: true });
+    state.acceptWebSocket(throwingTarget, ['controller', 'p2']);
+    throwingTarget.serializeAttachment({ role: 'controller', slot: 2 });
+    assert.doesNotThrow(() =>
+      room.webSocketMessage(s2, JSON.stringify({ type: 'signal', target: 2, data: { sdp: 'x' } })),
+    );
+
+    const throwingScreen = createMockSocket({ throwOnSend: true });
+    state.acceptWebSocket(throwingScreen, ['screen']);
+    throwingScreen.serializeAttachment({ role: 'screen', hostToken });
+    assert.doesNotThrow(() =>
+      room.webSocketMessage(p1, JSON.stringify({ type: 'input', data: { t: 'fire' } })),
+    );
+    assert.doesNotThrow(() =>
+      room.webSocketMessage(p1, JSON.stringify({ type: 'signal', data: { candidate: 'c' } })),
+    );
   });
 });
 

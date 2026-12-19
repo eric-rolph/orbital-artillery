@@ -1,8 +1,8 @@
 name: CI & Deploy to Cloudflare
 
 # Pull requests and pushes to main run syntax checks and the Node unit test
-# suite. Pushes to main (and manual workflow_dispatch) then ship to Cloudflare
-# Workers (script + Durable Object + static assets) via Wrangler.
+# suite. Pushes to main then ship to Cloudflare Workers (script + Durable Object
+# + static assets) via Wrangler.
 # Credentials live in repo secrets, never in the tree:
 #   CLOUDFLARE_API_TOKEN  – scoped API token (Workers Scripts: Edit)
 #   CLOUDFLARE_ACCOUNT_ID – target account id
@@ -43,7 +43,7 @@ jobs:
 
   deploy:
     needs: test
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:

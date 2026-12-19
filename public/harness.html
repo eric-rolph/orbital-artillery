@@ -48,7 +48,7 @@
       // 1. Wait for the screen to obtain a room code.
       const code = await until(() => {
         const t = scr.contentDocument?.getElementById('room-code')?.textContent;
-        return /^[A-Z2-9]{4}$/.test(t) ? t : null;
+        return /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/.test(t) ? t : null;
       }, 10000, 'room code');
       R.code = code;
       log('room code: ' + code);

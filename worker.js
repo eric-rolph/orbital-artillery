@@ -64,6 +64,7 @@ export default {
 
 // Unambiguous alphabet: no I/O/0/1 so a code read off a TV can't be mistyped.
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const ROOM_CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
 
 /** Cryptographically-random 4-char room code. 32^4 ≈ 1M combinations. */
 function makeRoomCode() {
@@ -72,6 +73,13 @@ function makeRoomCode() {
   let code = '';
   for (let i = 0; i < 4; i++) code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
   return code;
+}
+
+/** Cryptographically-random host token protecting an active room from takeover. */
+function makeHostToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /**
@@ -84,12 +92,14 @@ function openRoomAsScreen(request, env) {
     return new Response('Expected a WebSocket upgrade', { status: 426 });
   }
   // A refreshed/reconnecting screen may ask to RESUME its previous room
-  // (?code=ABCD) so already-joined phones stay bound to the same DO and the
-  // replay logic in attachScreen can rebuild its peers. Otherwise mint fresh.
+  // (?code=ABCD&token=...) so already-joined phones stay bound to the same DO
+  // and the replay logic in attachScreen can rebuild its peers. Without a token,
+  // mint a fresh room code so unauthenticated callers cannot target a live room.
   const url = new URL(request.url);
   const requested = (url.searchParams.get('code') || '').toUpperCase();
-  const code = /^[A-Z2-9]{4}$/.test(requested) ? requested : makeRoomCode();
-  return forwardToRoom(request, env, code, 'screen');
+  const token = url.searchParams.get('token') || '';
+  const code = ROOM_CODE_RE.test(requested) && token ? requested : makeRoomCode();
+  return forwardToRoom(request, env, code, 'screen', token);
 }
 
 /**
@@ -103,19 +113,21 @@ function joinRoomAsController(request, env) {
   }
   const url = new URL(request.url);
   const code = (url.searchParams.get('code') || '').toUpperCase();
-  if (!/^[A-Z2-9]{4}$/.test(code)) {
+  if (!ROOM_CODE_RE.test(code)) {
     return new Response('Invalid room code', { status: 400 });
   }
   return forwardToRoom(request, env, code, 'controller');
 }
 
 /** Resolve the DO for `code` and forward the upgrade, annotating role + code. */
-function forwardToRoom(request, env, code, role) {
+function forwardToRoom(request, env, code, role, token = '') {
   const id = env.ROOMS.idFromName(code);
   const stub = env.ROOMS.get(id);
   const doUrl = new URL(request.url);
   doUrl.searchParams.set('code', code);
   doUrl.searchParams.set('role', role);
+  if (token) doUrl.searchParams.set('token', token);
+  else doUrl.searchParams.delete('token');
   // Re-wrap the request so the Upgrade header + method survive the internal hop.
   return stub.fetch(new Request(doUrl.toString(), request));
 }
@@ -128,6 +140,7 @@ export class RoomDurableObject {
     this.state = state;
     this.env = env;
     this.sql = state.storage.sql; // SQLite storage backend (see wrangler migration).
+    this.hostToken = null;
 
     // Schema init must complete before any request touches storage. Wrapping it
     // in blockConcurrencyWhile also guards against the DO being rehydrated from
@@ -137,9 +150,16 @@ export class RoomDurableObject {
         CREATE TABLE IF NOT EXISTS room (
           id         INTEGER PRIMARY KEY CHECK (id = 1),
           code       TEXT,
+          host_token TEXT,
           created_at INTEGER
         );
       `);
+      try { this.sql.exec(`ALTER TABLE room ADD COLUMN host_token TEXT`); } catch {}
+      try {
+        const cursor = this.sql.exec(`SELECT host_token FROM room WHERE id = 1`);
+        const row = cursor?.toArray?.()?.[0];
+        if (row?.host_token) this.hostToken = row.host_token;
+      } catch {}
       this.sql.exec(`
         CREATE TABLE IF NOT EXISTS players (
           slot       INTEGER PRIMARY KEY,   -- player id: 1 or 2
@@ -155,11 +175,12 @@ export class RoomDurableObject {
     const url = new URL(request.url);
     const role = url.searchParams.get('role');
     const code = (url.searchParams.get('code') || '').toUpperCase();
+    const token = url.searchParams.get('token') || '';
 
     const { 0: client, 1: server } = new WebSocketPair();
 
     if (role === 'screen') {
-      this.attachScreen(server, code);
+      this.attachScreen(server, code, token);
     } else if (role === 'controller') {
       this.attachController(server);
     } else {
@@ -169,33 +190,70 @@ export class RoomDurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** Register the desktop screen socket and hand it its room code. */
-  attachScreen(server, code) {
-    // Newest screen wins: if an older screen socket is still bound (page
-    // refresh, network flap, or a fresh-code collision), close it with a
-    // distinct code so ITS client knows it was replaced and must not fight
-    // back by auto-reconnecting into this same room.
-    for (const old of this.state.getWebSockets('screen')) {
+  /** Register the desktop screen socket and hand it its room code + hostToken. */
+  attachScreen(server, code, providedToken = '') {
+    const activeScreens = this.state.getWebSockets('screen');
+    const activeControllers = this.state.getWebSockets('controller');
+    const existingToken =
+      activeScreens.map((ws) => ws.deserializeAttachment()?.hostToken).find(Boolean) ||
+      this.hostToken ||
+      null;
+
+    // Require matching hostToken before replacing an active screen socket or
+    // resuming a room that already has connected controllers.
+    if (activeScreens.length > 0) {
+      if (!existingToken || providedToken !== existingToken) {
+        this.state.acceptWebSocket(server, ['reject']);
+        server.send(JSON.stringify({
+          type: 'error',
+          reason: 'unauthorized',
+          message: 'Room is already hosted by another screen.',
+        }));
+        server.close(4003, 'unauthorized');
+        return;
+      }
+    } else if (activeControllers.length > 0 && existingToken && providedToken !== existingToken) {
+      this.state.acceptWebSocket(server, ['reject']);
+      server.send(JSON.stringify({
+        type: 'error',
+        reason: 'unauthorized',
+        message: 'Invalid host token for active room.',
+      }));
+      server.close(4003, 'unauthorized');
+      return;
+    }
+
+    // Only keep an existing token when the caller proved ownership; otherwise
+    // mint a fresh hostToken for the new room host.
+    const hostToken = existingToken && providedToken === existingToken
+      ? existingToken
+      : makeHostToken();
+
+    // Authorized takeover / reconnect: replace any prior screen socket with
+    // 4010 so its client knows not to fight back.
+    for (const old of activeScreens) {
       try { old.close(4010, 'replaced'); } catch {}
     }
 
+    this.hostToken = hostToken;
     // Persist the room record (durable across hibernation / eviction).
     this.sql.exec(
-      `INSERT INTO room (id, code, created_at) VALUES (1, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET code = excluded.code, created_at = excluded.created_at`,
+      `INSERT INTO room (id, code, host_token, created_at) VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET code = excluded.code, host_token = excluded.host_token, created_at = excluded.created_at`,
       code,
+      hostToken,
       Date.now(),
     );
 
     // Accept with hibernation. Tag 'screen' so getWebSockets('screen') finds it.
     this.state.acceptWebSocket(server, ['screen']);
-    server.serializeAttachment({ role: 'screen' });
+    server.serializeAttachment({ role: 'screen', hostToken });
 
-    server.send(JSON.stringify({ type: 'room-created', code }));
+    server.send(JSON.stringify({ type: 'room-created', code, hostToken }));
 
     // Reconnect case: if controllers are already live, replay their presence so
     // a refreshed screen can rebuild its peer connections.
-    for (const c of this.state.getWebSockets('controller')) {
+    for (const c of activeControllers) {
       const meta = c.deserializeAttachment();
       if (meta?.slot) server.send(JSON.stringify({ type: 'player-joined', playerId: meta.slot }));
     }
@@ -243,7 +301,9 @@ export class RoomDurableObject {
 
     // Tell the phone who it is; tell the screen a peer appeared (screen then offers).
     server.send(JSON.stringify({ type: 'joined', playerId: slot }));
-    for (const s of screens) s.send(JSON.stringify({ type: 'player-joined', playerId: slot }));
+    for (const s of screens) {
+      try { s.send(JSON.stringify({ type: 'player-joined', playerId: slot })); } catch {}
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -263,6 +323,7 @@ export class RoomDurableObject {
     } catch {
       return; // ignore malformed frames
     }
+    if (!msg || typeof msg !== 'object') return;
 
     // RELAY FALLBACK: when a phone's WebRTC handshake cannot complete (cellular,
     // AP isolation, symmetric NAT — anything STUN alone can't punch), the
@@ -271,7 +332,7 @@ export class RoomDurableObject {
     // carries traffic for players whose direct connection failed.
     if (msg.type === 'input' && meta.role === 'controller' && meta.slot) {
       for (const s of this.state.getWebSockets('screen')) {
-        s.send(JSON.stringify({ type: 'input', from: meta.slot, data: msg.data }));
+        try { s.send(JSON.stringify({ type: 'input', from: meta.slot, data: msg.data })); } catch {}
       }
       return;
     }
@@ -282,13 +343,13 @@ export class RoomDurableObject {
       // Fan a controller's signal to the screen, stamped with the sender's slot
       // so the screen knows which of its two peer connections it belongs to.
       for (const s of this.state.getWebSockets('screen')) {
-        s.send(JSON.stringify({ type: 'signal', from: meta.slot, data: msg.data }));
+        try { s.send(JSON.stringify({ type: 'signal', from: meta.slot, data: msg.data })); } catch {}
       }
     } else if (meta.role === 'screen') {
       // Route the screen's signal to exactly one phone, by player id tag.
       const targets = this.state.getWebSockets(`p${msg.target}`);
       for (const t of targets) {
-        t.send(JSON.stringify({ type: 'signal', from: 'screen', data: msg.data }));
+        try { t.send(JSON.stringify({ type: 'signal', from: 'screen', data: msg.data })); } catch {}
       }
     }
   }

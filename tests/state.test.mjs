@@ -16,7 +16,7 @@ import {
   startCountdown,
   stepWorld,
 } from '../public/screen/state.js';
-import { createScreenNetwork, getPlayerSlotState } from '../public/screen/network.js';
+import { ROOM_CODE_RE, createScreenNetwork, getPlayerSlotState } from '../public/screen/network.js';
 
 describe('Game state & controller input validation', () => {
   it('initializes lobby phase with two positioned turrets and zero scores', () => {
@@ -223,7 +223,7 @@ describe('Match lifecycle, scoring & win transitions', () => {
 });
 
 describe('Screen networking & signaling mesh', () => {
-  function createMockHarness({ initialRoom = 'HY7R', pcFactory } = {}) {
+  function createMockHarness({ initialRoom = 'HY7R', initialToken = 'tok-1', pcFactory } = {}) {
     const createdSockets = [];
     const createdPcs = [];
     const scheduled = [];
@@ -300,7 +300,9 @@ describe('Screen networking & signaling mesh', () => {
       }
     }
 
-    const store = new Map(initialRoom ? [['oa-room', initialRoom]] : []);
+    const store = new Map();
+    if (initialRoom) store.set('oa-room', initialRoom);
+    if (initialToken) store.set('oa-token', initialToken);
     const events = [];
     const net = createScreenNetwork(
       {
@@ -318,6 +320,7 @@ describe('Screen networking & signaling mesh', () => {
         RTCIceCandidate: class MockIceCandidate { constructor(c) { Object.assign(this, c); } },
         storage: {
           getItem: (k) => store.get(k) || null,
+          setItem: (k, v) => store.set(k, v),
           removeItem: (k) => store.delete(k),
         },
         location: { protocol: 'https:', host: 'orbital.example' },
@@ -341,11 +344,12 @@ describe('Screen networking & signaling mesh', () => {
 
     net.connect();
     assert.equal(createdSockets.length, 1);
-    assert.equal(createdSockets[0].url, 'wss://orbital.example/api/screen?code=HY7R');
+    assert.equal(createdSockets[0].url, 'wss://orbital.example/api/screen?code=HY7R&token=tok-1');
 
     const ws = createdSockets[0];
-    ws.emit('message', { data: JSON.stringify({ type: 'room-created', code: 'HY7R' }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'room-created', code: 'HY7R', hostToken: 'tok-1' }) });
     assert.equal(net.getRoomCode(), 'HY7R');
+    assert.equal(net.getHostToken(), 'tok-1');
 
     // Player 1 joins -> screen creates offerer PC + DataChannel and sends offer
     ws.emit('message', { data: JSON.stringify({ type: 'player-joined', playerId: 1 }) });
@@ -382,10 +386,12 @@ describe('Screen networking & signaling mesh', () => {
     assert.equal(net.hasPeer(1), false);
     assert.equal(net.bothReady(), false);
 
-    // 4010 takeover clears stored room code and schedules reconnect
+    // 4010 takeover clears stored room code and token and schedules reconnect
     ws.emit('close', { code: 4010 });
     assert.equal(net.getRoomCode(), '');
+    assert.equal(net.getHostToken(), '');
     assert.equal(store.has('oa-room'), false);
+    assert.equal(store.has('oa-token'), false);
     assert.equal(scheduled.length, 1);
     assert.equal(scheduled[0].ms, 1500);
 
@@ -584,6 +590,123 @@ describe('Screen networking & signaling mesh', () => {
     await Promise.resolve();
     assert.equal(warnings.length, 1);
     assert.equal(warnings[0][0], 'startPeer failed');
+  });
+
+  it('requires valid ROOM_CODE_RE + token to resume, clears on 4003, and ignores null/malformed JSON', () => {
+    assert.equal(ROOM_CODE_RE.test('HY7R'), true);
+    assert.equal(ROOM_CODE_RE.test('ABIO'), false);
+    assert.equal(ROOM_CODE_RE.test('AB01'), false);
+
+    // Missing token -> connects without ?code=
+    const noTok = createMockHarness({ initialRoom: 'HY7R', initialToken: '' });
+    noTok.net.connect();
+    assert.equal(noTok.createdSockets[0].url, 'wss://orbital.example/api/screen');
+
+    // Invalid alphabet code (I/O/0/1) -> connects without ?code=
+    const badCode = createMockHarness({ initialRoom: 'ABIO', initialToken: 'tok-1' });
+    badCode.net.connect();
+    assert.equal(badCode.createdSockets[0].url, 'wss://orbital.example/api/screen');
+
+    // Malformed / non-object JSON is safely ignored; 4003 clears stored room + token
+    const h = createMockHarness({ initialRoom: 'HY7R', initialToken: 'tok-1' });
+    h.net.connect();
+    const ws = h.createdSockets[0];
+    assert.doesNotThrow(() => ws.emit('message', { data: 'bad-json{' }));
+    assert.doesNotThrow(() => ws.emit('message', { data: 'null' }));
+    ws.emit('message', { data: JSON.stringify({ type: 'room-created', code: 'HY7R', hostToken: 'tok-2' }) });
+    assert.equal(h.store.get('oa-token'), 'tok-2');
+
+    ws.emit('close', { code: 4003 });
+    assert.equal(h.net.getRoomCode(), '');
+    assert.equal(h.net.getHostToken(), '');
+    assert.equal(h.store.has('oa-room'), false);
+    assert.equal(h.store.has('oa-token'), false);
+    assert.equal(h.scheduled.length, 1);
+  });
+});
+
+describe('Controller input & JSON guards', () => {
+  const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+
+  it('guards rect.width <= 0 in setPowerFromEvent, malformed WS JSON, and I/O/0/1 in room codes', () => {
+    const src = fs.readFileSync(path.join(publicDir, 'controller.js'), 'utf8');
+    const makeEl = (id) => ({
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      style: { setProperty() {} },
+      classList: { add() {}, remove() {} },
+      listeners: new Map(),
+      addEventListener(t, fn) {
+        if (!this.listeners.has(t)) this.listeners.set(t, []);
+        this.listeners.get(t).push(fn);
+      },
+      append() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
+    });
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    };
+    const sockets = [];
+    class MockWs {
+      static OPEN = 1;
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.listeners = new Map();
+        sockets.push(this);
+      }
+      addEventListener(t, fn) {
+        if (!this.listeners.has(t)) this.listeners.set(t, []);
+        this.listeners.get(t).push(fn);
+      }
+      emit(t, ev) {
+        for (const fn of this.listeners.get(t) || []) fn(ev);
+      }
+      close() {}
+    }
+
+    const ctx = vm.createContext({
+      location: { href: 'https://orbital.example/controller.html', protocol: 'https:', host: 'orbital.example' },
+      URL,
+      WebSocket: MockWs,
+      document: {
+        documentElement: { style: { setProperty() {} } },
+        body: { classList: { add() {}, remove() {} } },
+        getElementById: getEl,
+        addEventListener() {},
+      },
+      window: { addEventListener() {} },
+      navigator: {},
+      requestAnimationFrame: () => 0,
+      setTimeout,
+      clearTimeout,
+      console,
+      Math,
+      Number,
+    });
+
+    // Boot with zero-width powerTrack: power must stay 0.5 (not NaN)
+    vm.runInContext(src, ctx);
+    assert.equal(vm.runInContext('power', ctx), 0.5);
+    assert.equal(getEl('power-pct').textContent, '');
+
+    // Input handler strips I/O/0/1
+    const codeInput = getEl('code-input');
+    codeInput.value = 'a1o2i';
+    for (const fn of codeInput.listeners.get('input') || []) fn();
+    assert.equal(codeInput.value, 'A2');
+
+    // Valid code opens WS, and malformed/null WS frames do not throw
+    codeInput.value = 'HY7R';
+    for (const fn of getEl('connect-btn').listeners.get('click') || []) fn();
+    assert.equal(sockets.length, 1);
+    assert.doesNotThrow(() => sockets[0].emit('message', { data: 'not-json{' }));
+    assert.doesNotThrow(() => sockets[0].emit('message', { data: 'null' }));
   });
 });
 

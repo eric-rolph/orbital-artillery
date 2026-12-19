@@ -20,6 +20,7 @@
 
 const RTC_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
 const PLAYER_COLORS = { 1: '#ff6b6b', 2: '#4dd0ff' };
+const ROOM_CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
 
 // ------- Connection state -------
 let ws = null;
@@ -76,11 +77,11 @@ const fireBtn = document.getElementById('fire');
   // Wire the manual controls FIRST: if anything below (e.g. the auto-connect)
   // ever throws, the CONNECT button must still work as the fallback.
   codeInput.addEventListener('input', () => {
-    codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 4);
+    codeInput.value = codeInput.value.toUpperCase().replace(/[^ABCDEFGHJKLMNPQRSTUVWXYZ23456789]/g, '').slice(0, 4);
   });
   connectBtn.addEventListener('click', () => {
     const c = codeInput.value.trim().toUpperCase();
-    if (/^[A-Z2-9]{4}$/.test(c)) connect(c);
+    if (ROOM_CODE_RE.test(c)) connect(c);
     else gateMsg.textContent = 'Enter a valid 4-character code.';
   });
   codeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') connectBtn.click(); });
@@ -88,7 +89,7 @@ const fireBtn = document.getElementById('fire');
   // QR deep link: ?code=ABCD pre-fills and auto-connects.
   const url = new URL(location.href);
   const code = (url.searchParams.get('code') || '').toUpperCase();
-  if (/^[A-Z2-9]{4}$/.test(code)) {
+  if (ROOM_CODE_RE.test(code)) {
     codeInput.value = code;
     connect(code);
   }
@@ -113,14 +114,16 @@ function connect(code) {
 
   sock.addEventListener('message', async (ev) => {
     if (ws !== sock) return; // superseded by a newer connection attempt
-    const msg = JSON.parse(ev.data);
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
       case 'joined':
         playerId = msg.playerId;
         onJoined();
         break;
       case 'signal':
-        await handleSignal(msg.data);
+        try { await handleSignal(msg.data); } catch (err) { console.warn('handleSignal failed', err); }
         break;
       case 'error':
         failGate(msg.message || 'Could not join room.');
@@ -406,6 +409,7 @@ let powerActive = false;
 
 function setPowerFromEvent(clientX) {
   const rect = powerTrack.getBoundingClientRect();
+  if (rect.width <= 0 || !Number.isFinite(clientX)) return;
   let v = (clientX - rect.left) / rect.width;
   v = Math.max(0, Math.min(1, v));
   power = v;
