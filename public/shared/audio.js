@@ -10,8 +10,11 @@
  *   • Safe no-op in headless/Node test runtimes
  * ========================================================================== */
 
+import { Foley } from './foley.js';
+
 export function createAudioEngine(win = globalThis) {
   let ctx = null;
+  let foley = null;
   let muted = false;
   let musicEnabled = true;
   let noiseBuf = null;
@@ -37,6 +40,7 @@ export function createAudioEngine(win = globalThis) {
     if (!Ctor) return null;
     try {
       ctx = new Ctor();
+      foley = new Foley(ctx, ctx.destination);
       noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
       const data = noiseBuf.getChannelData(0);
       for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
@@ -125,7 +129,7 @@ export function createAudioEngine(win = globalThis) {
   function setMuted(next) {
     muted = !!next;
     try { win.localStorage?.setItem('oa-muted', muted ? '1' : '0'); } catch {}
-    if (muted) stopMusicBed();
+    if (muted) { foley?.stop(); stopMusicBed(); }
     else if (musicEnabled && ctx) startMusicBed(ctx);
     return muted;
   }
@@ -190,6 +194,8 @@ export function createAudioEngine(win = globalThis) {
     if (!c) return;
     const t0 = c.currentTime;
     const pScale = 0.8 + power * 0.45;
+    // A heavy slug drops the report. Lighter ordnance keeps its bright note.
+    foley.play('fire', .6 + .4 * power, 0, weaponId === 2 ? .84 : weaponId === 0 ? .98 : 1.15);
     if (weaponId === 2) {
       tone(c, 'sawtooth', 140 * pScale, 36, 0.28, 0.22);
       noiseBurst(c, t0, 0.22, 650, 120, 0.20, 0.8);
@@ -211,6 +217,7 @@ export function createAudioEngine(win = globalThis) {
   function graze() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('graze');
     const t0 = c.currentTime;
     tone(c, 'sawtooth', 260, 780, 0.36, 0.12, 0);
     tone(c, 'sine', 390, 1170, 0.38, 0.12, 0.02);
@@ -234,6 +241,7 @@ export function createAudioEngine(win = globalThis) {
   function satDeploy() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('satDeploy');
     tone(c, 'sine', 520, 1040, 0.16, 0.12, 0);
     tone(c, 'triangle', 780, 1560, 0.18, 0.10, 0.06);
   }
@@ -241,12 +249,14 @@ export function createAudioEngine(win = globalThis) {
   function satLaser() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('satLaser');
     tone(c, 'sawtooth', 1600, 420, 0.11, 0.09);
   }
 
   function cometShatter() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('crater', .78, 0, 1.25);
     [987.77, 1318.51, 1567.98, 2093].forEach((f, i) => {
       tone(c, 'sine', f, f * 0.96, 0.24, 0.10, i * 0.035);
     });
@@ -256,6 +266,7 @@ export function createAudioEngine(win = globalThis) {
   function lockIn() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('lockIn');
     tone(c, 'sine', 640, 960, 0.10, 0.10);
   }
 
@@ -269,6 +280,7 @@ export function createAudioEngine(win = globalThis) {
   function split() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('split');
     tone(c, 'sine', 520, 920, 0.08, 0.12, 0);
     tone(c, 'sine', 660, 1180, 0.09, 0.11, 0.04);
     tone(c, 'sine', 820, 1420, 0.10, 0.10, 0.08);
@@ -284,6 +296,7 @@ export function createAudioEngine(win = globalThis) {
   function airburst() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('airburst');
     tone(c, 'sawtooth', 200, 48, 0.24, 0.20);
     noiseBurst(c, c.currentTime, 0.26, 900, 110, 0.22, 0.9);
   }
@@ -300,7 +313,8 @@ export function createAudioEngine(win = globalThis) {
     if (!c) return;
     const t0 = c.currentTime;
     const vol = Math.min(0.28, 0.10 + intensity * 0.16);
-    noiseBurst(c, t0, 0.26 + intensity * 0.18, onTurret ? 1200 : 700, 75, vol, 0.8);
+    const hit = foley.play(onTurret ? 'direct' : 'crater', .38 + intensity * .76, 0, 1.11 - .21 * intensity);
+    noiseBurst(c, t0, 0.26 + intensity * 0.18, onTurret ? 1200 : 700, 75, hit ? vol * .72 : vol, 0.8);
     tone(c, 'sine', onTurret ? 180 : 120, 32, 0.28, vol * 1.1);
     if (onTurret) {
       tone(c, 'sawtooth', 420, 95, 0.18, vol * 0.5, 0.01);
@@ -310,6 +324,7 @@ export function createAudioEngine(win = globalThis) {
   function shieldUp() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('shieldUp');
     tone(c, 'sine', 380, 760, 0.14, 0.12);
   }
 
@@ -323,6 +338,7 @@ export function createAudioEngine(win = globalThis) {
   function vaporize() {
     const c = ensureContext();
     if (!c) return;
+    foley.play('vaporize');
     noiseBurst(c, c.currentTime, 0.22, 3200, 900, 0.10, 2.5);
   }
 
