@@ -194,6 +194,9 @@ export function createAudioEngine(win = globalThis) {
     if (!c) return;
     const t0 = c.currentTime;
     const pScale = 0.8 + power * 0.45;
+    // Breech snap precedes the main report.
+    noiseBurst(c, t0, 0.036, 3900, 920, 0.16, 1.1);
+    tone(c, 'triangle', 760, 91, 0.094, 0.15, 0.013);
     // A heavy slug drops the report. Lighter ordnance keeps its bright note.
     foley.play('fire', .6 + .4 * power, 0, weaponId === 2 ? .84 : weaponId === 0 ? .98 : 1.15);
     if (weaponId === 2) {
@@ -313,11 +316,16 @@ export function createAudioEngine(win = globalThis) {
     if (!c) return;
     const t0 = c.currentTime;
     const vol = Math.min(0.28, 0.10 + intensity * 0.16);
-    const hit = foley.play(onTurret ? 'direct' : 'crater', .38 + intensity * .76, 0, 1.11 - .21 * intensity);
-    noiseBurst(c, t0, 0.26 + intensity * 0.18, onTurret ? 1200 : 700, 75, hit ? vol * .72 : vol, 0.8);
+    const rate = (onTurret ? 1.11 : .98) - .21 * intensity;
+    const hit = foley.play(onTurret ? 'direct' : 'crater', .38 + intensity * .76, 0, rate);
+    noiseBurst(c, t0, 0.26 + intensity * 0.18, onTurret ? 1200 : 410, 75, hit ? vol * .72 : vol, 0.8);
     tone(c, 'sine', onTurret ? 180 : 120, 32, 0.28, vol * 1.1);
     if (onTurret) {
-      tone(c, 'sawtooth', 420, 95, 0.18, vol * 0.5, 0.01);
+      tone(c, 'sine', 1430, 1380, 0.41, vol * 0.55, 0.011);
+      tone(c, 'sine', 2190, 2140, 0.23, vol * 0.29, 0.019);
+    } else {
+      // Displaced soil lands after the crater opens.
+      noiseBurst(c, t0 + 0.083, 0.19, 670, 145, vol * 0.38, 0.65);
     }
   }
 
