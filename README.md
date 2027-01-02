@@ -8,6 +8,8 @@ A two-player artillery duel in the browser, fought between two planets circling 
 [![WebRTC P2P](https://img.shields.io/badge/WebRTC-Peer--to--Peer-38bdf8)](public/screen.js)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20Durable%20Objects-f97316)](worker.js)
 
+[![Two planets orbiting a star during an Orbital Artillery duel with a 2x Solar Boost shot](docs/gameplay.jpg)](https://orbital-artillery.ericrolph.workers.dev/play.html?mode=solo)
+
 ## Ways to play
 
 | Mode | What happens |
